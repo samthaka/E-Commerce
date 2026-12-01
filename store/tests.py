@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
@@ -19,7 +20,9 @@ from unittest.mock import MagicMock, patch
 
 import stripe
 from allauth.account.models import EmailAddress
+from PIL import Image
 
+from ecommerce.middleware import ExceptionLoggingMiddleware
 from .admin import OrderAdmin, ProductAdmin
 from .cache import get_catalog_products
 from .forms import SearchForm
@@ -327,6 +330,22 @@ class ShippoClientTests(TestCase):
         item.save()
         with self.assertRaisesMessage(InvalidParcelError, "A valid quantity is required for Unpacked."):
             order_parcels(order)
+
+
+class ExceptionLoggingMiddlewareTests(TestCase):
+    def test_unhandled_exception_is_logged_with_traceback(self):
+        middleware = ExceptionLoggingMiddleware(lambda request: None)
+        request = SimpleNamespace(method="GET", path="/broken")
+
+        try:
+            raise RuntimeError("test failure")
+        except RuntimeError as exception:
+            with self.assertLogs("ecommerce.exceptions", level="ERROR") as logs:
+                middleware.process_exception(request, exception)
+
+        self.assertIn("Unhandled exception for GET /broken", logs.output[0])
+        self.assertIn("Traceback (most recent call last)", logs.output[0])
+        self.assertIn("RuntimeError: test failure", logs.output[0])
 
 
 class ProductImportCommandTests(TestCase):
@@ -637,6 +656,23 @@ class StoreModelTests(TestCase):
 
     def test_product_without_image_has_empty_image_url(self):
         self.assertEqual(self.product.imageURL, "")
+
+    def test_product_image_is_written_to_media_root(self):
+        with TemporaryDirectory() as media_root:
+            with override_settings(MEDIA_ROOT=media_root):
+                image_buffer = io.BytesIO()
+                Image.new("RGB", (1, 1), color="red").save(image_buffer, format="PNG")
+                image_contents = image_buffer.getvalue()
+
+                self.product.image.save(
+                    "test-product.png",
+                    ContentFile(image_contents),
+                    save=True,
+                )
+
+                image_path = Path(media_root) / self.product.image.name
+                self.assertTrue(image_path.is_file())
+                self.assertEqual(image_path.read_bytes(), image_contents)
 
     def test_product_requires_a_vendor(self):
         with self.assertRaises(IntegrityError):

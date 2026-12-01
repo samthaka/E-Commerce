@@ -8,6 +8,9 @@ User=wizard
 WorkingDirectory=/home/wizard/ecommerce
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/wizard/ecommerce/.env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ecommerce
 ExecStart=/usr/bin/env ENV_CONFIG=prod DJANGO_ENV_FILE=/home/wizard/ecommerce/.env /home/wizard/.pyenv/versions/3.10.13/envs/e-commerce/bin/gunicorn --workers 2 --timeout 60 --access-logfile - --error-logfile - --bind 127.0.0.1:8000 ecommerce.wsgi:application
 Restart=on-failure
 RestartSec=5
