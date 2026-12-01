@@ -87,7 +87,7 @@ INSTALLED_APPS = [
     'allauth.socialaccount.providers.google' # For Google OAuth
 ]
 
-SITE_ID = 1  # Required by django-allauth
+SITE_ID = 2  # Required by django-allauth
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
