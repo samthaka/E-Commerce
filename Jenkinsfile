@@ -103,6 +103,10 @@ pipeline {
                     sudo -n /usr/bin/ln -sfn "$NGINX_SITE" "$NGINX_LINK"
                     sudo -n /usr/bin/setfacl -m u:www-data:--x /home/wizard
                     sudo -n /usr/bin/setfacl -m u:www-data:--x "$DEPLOY_DIR"
+                    sudo -n /usr/bin/setfacl -R -m u:wizard:rwX "$DEPLOY_DIR/products"
+                    sudo -n /usr/bin/setfacl -d -m u:wizard:rwX "$DEPLOY_DIR/products"
+                    sudo -n -u wizard test -r "$DEPLOY_DIR/products"
+                    sudo -n -u wizard test -w "$DEPLOY_DIR/products"
                     sudo -n /usr/bin/setfacl -R -m u:www-data:r-X \
                         "$DEPLOY_DIR/staticfiles" "$DEPLOY_DIR/products"
                     sudo -n /usr/bin/setfacl -d -m u:www-data:r-X \
