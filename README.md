@@ -86,3 +86,15 @@ Tests are blocked unless `ENV_CONFIG=test`.
 ```bash
 ENV_CONFIG=test pytest
 ```
+
+## Production logs
+
+The `ecommerce` systemd service sends application and Gunicorn output to the
+journal. Unhandled application exceptions are logged with their traceback.
+The service runs as `wizard`; deployment grants that user read/write access to
+the media directory while allowing Nginx (`www-data`) to read product media.
+
+```bash
+sudo journalctl -u ecommerce.service -f
+sudo journalctl -u ecommerce.service --since "1 hour ago"
+```
