@@ -10,7 +10,7 @@ from django.urls import reverse
 from allauth.account.models import EmailAddress
 from unittest.mock import patch
 
-from store.models import Customer, Order, Product
+from store.models import Category, Customer, Order, Product
 
 from .admin import VendorAdmin
 from .models import Vendor
@@ -85,12 +85,14 @@ class InventoryViewsTests(TestCase):
 
     def test_vendor_can_create_update_and_delete_products(self):
         self.client.force_login(self.user)
+        category = Category.objects.get(slug="apparel-tops")
         create_response = self.client.post(
             reverse("inventory:product_create"),
             {
                 "name": "New product",
                 "sku": "NEW-001",
                 "description": "A vendor product",
+                "category": str(category.pk),
                 "price": "19.95",
                 "stock_quantity": "6",
                 "digital": "",
@@ -109,6 +111,7 @@ class InventoryViewsTests(TestCase):
                 "name": "Updated product",
                 "sku": "NEW-001",
                 "description": "Updated details",
+                "category": str(category.pk),
                 "price": "21.00",
                 "stock_quantity": "9",
                 "digital": "",
@@ -125,6 +128,24 @@ class InventoryViewsTests(TestCase):
         self.assertRedirects(delete_response, reverse("inventory:dashboard"))
         self.assertFalse(Product.objects.filter(pk=product.pk).exists())
 
+    def test_vendor_cannot_create_product_without_a_category(self):
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("inventory:product_create"),
+            {
+                "name": "Uncategorized product",
+                "sku": "UNCAT-001",
+                "price": "19.95",
+                "stock_quantity": "1",
+                "digital": "",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].has_error("category", "required"))
+        self.assertFalse(Product.objects.filter(sku="UNCAT-001").exists())
+
     def test_vendor_product_form_marks_required_fields(self):
         self.client.force_login(self.user)
 
@@ -133,6 +154,12 @@ class InventoryViewsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context["form"].fields["name"].required)
         self.assertTrue(response.context["form"].fields["sku"].required)
+        category_field = response.context["form"].fields["category"]
+        self.assertTrue(category_field.required)
+        self.assertTrue(category_field.queryset.exists())
+        self.assertTrue(
+            all(category.children.count() == 0 for category in category_field.queryset)
+        )
         self.assertContains(response, 'name="name"')
         self.assertContains(response, 'name="sku"')
         self.assertContains(response, "Required")

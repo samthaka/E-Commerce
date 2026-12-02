@@ -1,6 +1,8 @@
 from django.contrib import admin
 from django.contrib import messages
+from django import forms
 from django.db.models import Q
+from django.utils.text import slugify
 from .models import *
 from .shippo import ShippoClient, ShippoError, transaction_fields
 
@@ -9,6 +11,45 @@ from django.utils.html import mark_safe
 admin.site.site_header = 'E-commerce'
 admin.site.site_title = 'E-commerce'
 admin.site.index_title = 'Admin'
+
+
+class CategoryAdminForm(forms.ModelForm):
+    slug = forms.SlugField(
+        required=False,
+        max_length=160,
+        help_text="Leave blank to generate a slug from the parent category and name.",
+    )
+
+    class Meta:
+        model = Category
+        fields = "__all__"
+
+    def clean(self):
+        cleaned_data = super().clean()
+        name = cleaned_data.get("name")
+        parent = cleaned_data.get("parent")
+
+        if parent and self.instance.pk:
+            ancestor = parent
+            while ancestor:
+                if ancestor.pk == self.instance.pk:
+                    self.add_error("parent", "A category cannot be its own ancestor.")
+                    break
+                ancestor = ancestor.parent
+
+        if name and not cleaned_data.get("slug"):
+            parent_slug = parent.slug if parent else ""
+            cleaned_data["slug"] = slugify("-".join(filter(None, (parent_slug, name))))
+        return cleaned_data
+
+
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    form = CategoryAdminForm
+    list_display = ("name", "parent", "slug")
+    list_filter = ("parent",)
+    search_fields = ("name", "slug")
+
 
 class ProductAdmin(admin.ModelAdmin):
     list_display = (
@@ -44,8 +85,18 @@ class ProductAdmin(admin.ModelAdmin):
             kwargs['queryset'] = db_field.remote_field.model.objects.filter(
                 Q(user__isnull=True) | Q(user__is_staff=False)
             )
+        elif db_field.name == "category":
+            kwargs["queryset"] = Category.objects.filter(children__isnull=True)
         formfield = super().formfield_for_foreignkey(db_field, request, **kwargs)
         return formfield
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        if obj and obj.category_id:
+            form.base_fields["category"].queryset = Category.objects.filter(
+                Q(children__isnull=True) | Q(pk=obj.category_id)
+            )
+        return form
 
     def image_preview(self, obj):
         if obj.image:
