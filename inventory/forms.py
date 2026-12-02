@@ -1,12 +1,22 @@
 from django import forms
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.db.models import Q
 
-from store.models import Product
+from store.models import Category, Product
 
 
 class VendorProductForm(forms.ModelForm):
     sku = forms.CharField(max_length=64)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        categories = Category.objects.filter(children__isnull=True)
+        if self.instance.pk and self.instance.category_id:
+            categories = Category.objects.filter(
+                Q(children__isnull=True) | Q(pk=self.instance.category_id)
+            )
+        self.fields["category"].queryset = categories
 
     class Meta:
         model = Product

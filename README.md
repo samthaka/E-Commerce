@@ -17,6 +17,12 @@ Every product must belong to a vendor. Administrators can add products from the
 Products page in Django admin, but must select a vendor; administrator accounts
 cannot own products. Vendors can manage only their own products.
 
+Product categories are managed by administrators from **Categories** in Django
+admin. Migrations create starter categories under **Apparel** and **Accessories**;
+staff can add more categories there, and vendors can select leaf categories when
+adding or editing products. Existing products without a category remain valid, but
+new product forms require one. A category in use by products cannot be deleted.
+
 Imported products receive a stable `MNY-{id}` SKU and an initial stock quantity of
 zero, in addition to the storefront's existing product, category, image, and shipping
 fields.

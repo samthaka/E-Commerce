@@ -14,6 +14,7 @@ from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
@@ -23,7 +24,7 @@ from allauth.account.models import EmailAddress
 from PIL import Image
 
 from ecommerce.middleware import ExceptionLoggingMiddleware
-from .admin import OrderAdmin, ProductAdmin
+from .admin import CategoryAdmin, OrderAdmin, ProductAdmin
 from .cache import get_catalog_products
 from .forms import SearchForm
 from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
@@ -638,7 +639,7 @@ class StoreModelTests(TestCase):
             name="Test Customer",
             email="customer@example.com",
         )
-        self.category = Category.objects.create(name="Accessories", slug="accessories")
+        self.category = Category.objects.get(slug="accessories")
         self.product = create_test_product(
             name="Canvas Bag",
             price=Decimal("12.50"),
@@ -764,18 +765,14 @@ class StoreViewTests(TestCase):
             email="shopper@example.com",
             password="secure-pass",
         )
-        self.accessories = Category.objects.create(name="Accessories", slug="accessories")
-        self.bags = Category.objects.create(
-            name="Bags",
-            slug="accessories-bags",
-            parent=self.accessories,
-        )
+        self.accessories = Category.objects.get(slug="accessories")
+        self.bags = Category.objects.get(slug="accessories-bags")
         self.bag_category = Category.objects.create(
             name="Backpacks",
             slug="accessories-bags-backpacks",
             parent=self.bags,
         )
-        self.watch_category = Category.objects.create(name="Watches", slug="watches")
+        self.watch_category = Category.objects.get(slug="accessories-watches")
         self.bag = create_test_product(
             name="Canvas Bag",
             price=Decimal("12.50"),
@@ -2428,10 +2425,11 @@ class AdminTests(TestCase):
         )
 
     def test_store_models_are_registered_with_admin(self):
-        for model in (Customer, Product, Order, OrderItem, ShippingModel):
+        for model in (Category, Customer, Product, Order, OrderItem, ShippingModel):
             with self.subTest(model=model):
                 self.assertIn(model, admin.site._registry)
 
+        self.assertIsInstance(admin.site._registry[Category], CategoryAdmin)
         product_admin = admin.site._registry[Product]
         self.assertIsInstance(product_admin, ProductAdmin)
         self.assertIn("name", product_admin.search_fields)
@@ -2445,6 +2443,59 @@ class AdminTests(TestCase):
         self.assertEqual(
             product_admin.image_preview(product_with_image),
             '<img src="/images/product.jpg" style="width: 100px;"/>',
+        )
+
+    def test_starter_category_taxonomy_is_seeded(self):
+        apparel = Category.objects.get(slug="apparel")
+        accessories = Category.objects.get(slug="accessories")
+
+        self.assertSetEqual(
+            set(apparel.children.values_list("name", flat=True)),
+            {"Tops", "Bottoms", "Dresses", "Outerwear"},
+        )
+        self.assertSetEqual(
+            set(accessories.children.values_list("name", flat=True)),
+            {"Bags", "Watches", "Other accessories"},
+        )
+
+    def test_category_in_use_by_a_product_cannot_be_deleted(self):
+        with self.assertRaises(ProtectedError):
+            self.product.category.delete()
+
+    def test_admin_can_create_a_category_under_a_parent(self):
+        admin_user = User.objects.create_superuser(
+            username="category-admin",
+            email="category-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+        parent = Category.objects.get(slug="apparel")
+
+        response = self.client.post(
+            reverse("admin:store_category_add"),
+            {"name": "Footwear", "slug": "", "parent": str(parent.pk), "_save": "Save"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        category = Category.objects.get(name="Footwear", parent=parent)
+        self.assertEqual(category.slug, "apparel-footwear")
+
+    def test_admin_product_form_requires_a_leaf_category(self):
+        admin_user = User.objects.create_superuser(
+            username="product-admin",
+            email="product-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+
+        response = self.client.get(reverse("admin:store_product_add"))
+
+        self.assertEqual(response.status_code, 200)
+        category_field = response.context["adminform"].form.fields["category"]
+        self.assertTrue(category_field.required)
+        self.assertTrue(category_field.queryset.exists())
+        self.assertTrue(
+            all(category.children.count() == 0 for category in category_field.queryset)
         )
 
     def test_admin_site_labels_are_configured(self):

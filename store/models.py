@@ -110,8 +110,7 @@ class Product(models.Model):
     category = models.ForeignKey(
         Category,
         null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
+        on_delete=models.PROTECT,
         related_name="products",
     )
 
