@@ -12,7 +12,7 @@ from .models import Category, Product
 from .product_sku import generate_product_sku
 
 
-REQUIRED_COLUMNS = {"name", "price", "category"}
+REQUIRED_COLUMNS = {"name", "price", "category", "image_number"}
 OPTIONAL_COLUMNS = {
     "sku",
     "description",
@@ -118,6 +118,16 @@ def _parse_rows(csv_file):
     return rows
 
 
+def _positive_image_number(value):
+    if not value or not value.isascii() or not value.isdecimal():
+        return None
+    try:
+        image_number = int(value)
+    except ValueError:
+        return None
+    return image_number if image_number > 0 else None
+
+
 def _validate_image(upload, row_number):
     if PurePath(upload.name).suffix.casefold() not in IMAGE_EXTENSIONS:
         raise ProductImportError(f"Image for CSV row {row_number} must be a supported image file.")
@@ -155,21 +165,63 @@ def import_products_from_uploads(uploads, vendor, category_overrides=None):
         raise ProductImportError("The selected folder contains no supported product images.")
 
     rows = _parse_rows(csv_files[0])
-    rows.sort(key=lambda item: (item[1].get("name", "").casefold(), item[0]))
-    image_files.sort(key=lambda upload: (PurePath(upload.name).name.casefold(), PurePath(upload.name).name))
-    if len(rows) != len(image_files):
-        raise ProductImportError(
-            f"The CSV has {len(rows)} product rows but the folder has {len(image_files)} images."
-        )
-    names = [PurePath(upload.name).name.casefold() for upload in image_files]
-    if len(names) != len(set(names)):
-        raise ProductImportError("Image filenames must be unique.")
+    csv_image_numbers = {}
+    for row_number, row in rows:
+        image_number = _positive_image_number(row.get("image_number", ""))
+        if image_number is None:
+            raise ProductImportError(
+                f"CSV row {row_number}: image_number must be a positive whole number."
+            )
+        if image_number in csv_image_numbers:
+            raise ProductImportError(
+                f"CSV row {row_number}: image_number {image_number} is already used "
+                f"on CSV row {csv_image_numbers[image_number]}."
+            )
+        csv_image_numbers[image_number] = row_number
+
+    images_by_number = {}
+    for image_file in image_files:
+        image_name = PurePath(image_file.name).name
+        image_number = _positive_image_number(PurePath(image_name).stem)
+        if image_number is None:
+            raise ProductImportError(
+                f"Image filename {image_name!r} must be a positive number with an "
+                "image extension, for example 1.jpg."
+            )
+        if image_number in images_by_number:
+            other_name = PurePath(images_by_number[image_number].name).name
+            raise ProductImportError(
+                f"Image files {other_name!r} and {image_name!r} use the same "
+                f"image number {image_number}."
+            )
+        images_by_number[image_number] = image_file
+
+    missing_images = sorted(csv_image_numbers.keys() - images_by_number.keys())
+    unreferenced_images = sorted(images_by_number.keys() - csv_image_numbers.keys())
+    if missing_images or unreferenced_images:
+        problems = []
+        if missing_images:
+            problems.append(
+                "No image file found for image_number(s): "
+                + ", ".join(map(str, missing_images))
+                + "."
+            )
+        if unreferenced_images:
+            problems.append(
+                "Image file number(s) not referenced by the CSV: "
+                + ", ".join(map(str, unreferenced_images))
+                + "."
+            )
+        raise ProductImportError(" ".join(problems))
 
     categories, category_matches = _category_lookup()
     prepared = []
     category_issues = []
     seen_skus = set()
-    for (row_number, row), image_file in zip(rows, image_files):
+    for row_number, row in rows:
+        image_file = images_by_number[
+            _positive_image_number(row.get("image_number", ""))
+        ]
         if not row.get("name"):
             raise ProductImportError(f"CSV row {row_number}: name is required.")
         if len(row["name"]) > 200:

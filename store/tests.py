@@ -2577,7 +2577,7 @@ class AdminTests(TestCase):
                 self.assertNotIn(field, digital_form.errors)
 
     @override_settings(ENV_CONFIG="prod")
-    def test_admin_import_pairs_products_and_images_alphabetically(self):
+    def test_admin_import_pairs_products_by_image_number(self):
         admin_user = User.objects.create_superuser(
             username="import-admin",
             email="import-admin@example.com",
@@ -2594,15 +2594,15 @@ class AdminTests(TestCase):
         csv_file = SimpleUploadedFile(
             "products.csv",
             (
-                "name,price,category,sku,description,shipping_weight,"
+                "name,price,category,image_number,sku,description,shipping_weight,"
                 "shipping_length,shipping_width,shipping_height\n"
-                "Zulu Coat,25.00,test,CUSTOM-ZULU,Coat,1.00,10,8,2\n"
-                "Alpha Bag,10.00,test,,Bag,1.50,12,10,3\n"
+                "Zulu Coat,25.00,test,1,CUSTOM-ZULU,Coat,1.00,10,8,2\n"
+                "Alpha Bag,10.00,test,2,,Bag,1.50,12,10,3\n"
             ).encode(),
             content_type="text/csv",
         )
         image_files = []
-        for name, color in (("z-coat.png", "blue"), ("a-bag.png", "red")):
+        for name, color in (("2.png", "blue"), ("1.png", "red")):
             image = io.BytesIO()
             Image.new("RGB", (2, 2), color=color).save(image, format="PNG")
             image_files.append(
@@ -2621,8 +2621,8 @@ class AdminTests(TestCase):
             for product in Product.objects.exclude(pk=self.product.pk)
         }
         self.assertEqual(set(imported), {"Alpha Bag", "Zulu Coat"})
-        self.assertEqual(imported["Alpha Bag"].image.name, "a-bag.png")
-        self.assertEqual(imported["Zulu Coat"].image.name, "z-coat.png")
+        self.assertEqual(imported["Zulu Coat"].image.name, "1.png")
+        self.assertEqual(imported["Alpha Bag"].image.name, "2.png")
         self.assertEqual(imported["Alpha Bag"].vendor, vendor)
         self.assertEqual(
             imported["Alpha Bag"].sku,
@@ -2645,13 +2645,13 @@ class AdminTests(TestCase):
         self.client.force_login(admin_user)
         csv_file = SimpleUploadedFile(
             "products.csv",
-            b"name,price,category\nImported Product,10.00,test\n",
+            b"name,price,category,image_number\nImported Product,10.00,test,1\n",
             content_type="text/csv",
         )
         image = io.BytesIO()
         Image.new("RGB", (2, 2)).save(image, format="PNG")
-        image_file = SimpleUploadedFile("product.png", image.getvalue(), content_type="image/png")
-        second_image = SimpleUploadedFile("another.png", image.getvalue(), content_type="image/png")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
+        second_image = SimpleUploadedFile("2.png", image.getvalue(), content_type="image/png")
 
         response = self.client.post(
             reverse("admin:store_product_import"),
@@ -2662,7 +2662,7 @@ class AdminTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "CSV has 1 product rows but the folder has 2 images.")
+        self.assertContains(response, "Image file number(s) not referenced by the CSV: 2.")
         self.assertFalse(Product.objects.filter(name="Imported Product").exists())
 
     def test_admin_import_requires_positive_shipping_fields_for_physical_products(self):
@@ -2688,16 +2688,16 @@ class AdminTests(TestCase):
                 csv_file = SimpleUploadedFile(
                     "products.csv",
                     (
-                        "name,price,category,shipping_weight,shipping_length,"
+                        "name,price,category,image_number,shipping_weight,shipping_length,"
                         "shipping_width,shipping_height\n"
-                        f"{product_name},10.00,test,{dimensions}\n"
+                        f"{product_name},10.00,test,1,{dimensions}\n"
                     ).encode(),
                     content_type="text/csv",
                 )
                 image = io.BytesIO()
                 Image.new("RGB", (2, 2)).save(image, format="PNG")
                 image_file = SimpleUploadedFile(
-                    "product.png",
+                    "1.png",
                     image.getvalue(),
                     content_type="image/png",
                 )
@@ -2726,12 +2726,12 @@ class AdminTests(TestCase):
         self.client.force_login(admin_user)
         csv_file = SimpleUploadedFile(
             "products.csv",
-            b"name,price,category,digital\nDigital Item,10.00,test,true\n",
+            b"name,price,category,image_number,digital\nDigital Item,10.00,test,1,true\n",
             content_type="text/csv",
         )
         image = io.BytesIO()
         Image.new("RGB", (2, 2)).save(image, format="PNG")
-        image_file = SimpleUploadedFile("digital-item.png", image.getvalue(), content_type="image/png")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
 
         with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
             response = self.client.post(
@@ -2764,15 +2764,15 @@ class AdminTests(TestCase):
         csv_file = SimpleUploadedFile(
             "products.csv",
             (
-                "name,price,category,shipping_weight,shipping_length,"
+                "name,price,category,image_number,shipping_weight,shipping_length,"
                 "shipping_width,shipping_height\n"
-                "Imported Top,10.00,Tops,1.00,10,8,2\n"
+                "Imported Top,10.00,Tops,1,1.00,10,8,2\n"
             ).encode(),
             content_type="text/csv",
         )
         image = io.BytesIO()
         Image.new("RGB", (2, 2)).save(image, format="PNG")
-        image_file = SimpleUploadedFile("imported-top.png", image.getvalue(), content_type="image/png")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
 
         with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
             response = self.client.post(
@@ -2804,16 +2804,16 @@ class AdminTests(TestCase):
             csv_file = SimpleUploadedFile(
                 "products.csv",
                 (
-                    "name,price,category,shipping_weight,shipping_length,"
+                    "name,price,category,image_number,shipping_weight,shipping_length,"
                     "shipping_width,shipping_height\n"
-                    "Imported Top,10.00,Apparel,1.00,10,8,2\n"
+                    "Imported Top,10.00,Apparel,1,1.00,10,8,2\n"
                 ).encode(),
                 content_type="text/csv",
             )
             image = io.BytesIO()
             Image.new("RGB", (2, 2)).save(image, format="PNG")
             image_file = SimpleUploadedFile(
-                "imported-top.png",
+                "1.png",
                 image.getvalue(),
                 content_type="image/png",
             )

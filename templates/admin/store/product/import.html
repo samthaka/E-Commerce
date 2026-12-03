@@ -6,13 +6,15 @@
     <p>
       Select one vendor and a folder containing one CSV file and its product images.
       Supported image formats are JPG, JPEG, PNG, GIF, and WEBP.
-      Images are matched to CSV rows alphabetically: image filenames are sorted A-Z,
-      and product rows are sorted by the <code>name</code> column. Make sure both
-      orders correspond, or images may be assigned to the wrong products.
+      Number each image filename with its matching product number, such as
+      <code>1.jpg</code>, <code>2.png</code>, and <code>121.webp</code>. The CSV must
+      include an <code>image_number</code> column with the corresponding number for
+      every product. The importer matches by these numbers; it does not rely on
+      filename sorting or product names.
     </p>
     <p>
-      The CSV must include <code>name</code>, <code>price</code>, and
-      <code>category</code> columns. Category values can be a unique leaf category
+      The CSV must include <code>name</code>, <code>price</code>, <code>category</code>,
+      and <code>image_number</code> columns. Category values can be a unique leaf category
       name, slug, or full path. Parent categories cannot be assigned to products.
       In the starter taxonomy, <code>Apparel</code> and <code>Accessories</code> are
       parents; <code>Tops</code>, <code>Bottoms</code>, <code>Bags</code>, and the
