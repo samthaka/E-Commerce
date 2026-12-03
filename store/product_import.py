@@ -39,7 +39,7 @@ class CategoryResolutionRequired(ProductImportError):
         super().__init__("Review the category values before importing.")
 
 
-def _decimal(value, field, row_number, *, required=False):
+def _decimal(value, field, row_number, *, required=False, allow_negative=False):
     value = (value or "").strip()
     if not value and not required:
         return None
@@ -49,10 +49,13 @@ def _decimal(value, field, row_number, *, required=False):
         number = None
     if number is None or not number.is_finite():
         raise ProductImportError(f"CSV row {row_number}: {field} must be a valid number.")
-    if (required and number <= 0) or (not required and number < 0):
-        qualifier = "greater than zero" if required else "zero or greater"
-        raise ProductImportError(f"CSV row {row_number}: {field} must be {qualifier}.")
-    if number.as_tuple().exponent < -2 or number >= Decimal("100000"):
+    if required and number <= 0:
+        raise ProductImportError(
+            f"CSV row {row_number}: {field} must be greater than zero."
+        )
+    if number < 0 and not allow_negative:
+        raise ProductImportError(f"CSV row {row_number}: {field} must be zero or greater.")
+    if number.as_tuple().exponent < -2 or abs(number) >= Decimal("100000"):
         raise ProductImportError(
             f"CSV row {row_number}: {field} allows at most two decimals and five digits."
         )
@@ -221,6 +224,7 @@ def import_products_from_uploads(uploads, vendor, category_overrides=None):
         digital_text = row.get("digital", "").casefold()
         if digital_text not in {"", "true", "false", "1", "0", "yes", "no"}:
             raise ProductImportError(f"CSV row {row_number}: digital must be true or false.")
+        is_digital = digital_text in {"true", "1", "yes"}
         gender = row.get("gender", "")
         if gender and gender not in dict(Product.GENDER_CHOICES):
             raise ProductImportError(f"CSV row {row_number}: gender is not a supported value.")
@@ -242,7 +246,7 @@ def import_products_from_uploads(uploads, vendor, category_overrides=None):
             "sku": sku,
             "price": price,
             "stock_quantity": stock_quantity,
-            "digital": digital_text in {"true", "1", "yes"},
+            "digital": is_digital,
             "description": row.get("description", ""),
             "category": category,
             "gender": gender,
@@ -252,7 +256,18 @@ def import_products_from_uploads(uploads, vendor, category_overrides=None):
             "usage": row.get("usage", ""),
         }
         for field in ("shipping_weight", "shipping_length", "shipping_width", "shipping_height"):
-            values[field] = _decimal(row.get(field), field, row_number)
+            if not is_digital and not row.get(field):
+                raise ProductImportError(
+                    f"CSV row {row_number}: {field} is required for physical products "
+                    "to support shipping labels."
+                )
+            values[field] = _decimal(
+                row.get(field),
+                field,
+                row_number,
+                required=not is_digital,
+                allow_negative=is_digital,
+            )
         for field, max_length in (("gender", 10), ("base_colour", 50), ("season", 20), ("usage", 30)):
             if len(values[field]) > max_length:
                 raise ProductImportError(
