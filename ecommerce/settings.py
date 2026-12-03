@@ -66,6 +66,7 @@ if ENV_CONFIG == "prod":
         os.getenv("SECURE_HSTS_PRELOAD", "false").strip().lower() == "true"
     )
 CATALOG_CACHE_TIMEOUT = int(os.getenv("CATALOG_CACHE_TIMEOUT", "60"))
+DATA_UPLOAD_MAX_NUMBER_FILES = int(os.getenv("DATA_UPLOAD_MAX_NUMBER_FILES", "100"))
 DJANGO_REDIS_LOG_IGNORED_EXCEPTIONS = True
 
 # Application definition
@@ -87,7 +88,7 @@ INSTALLED_APPS = [
     'allauth.socialaccount.providers.google' # For Google OAuth
 ]
 
-SITE_ID = 2  # Required by django-allauth
+SITE_ID = int(os.getenv("SITE_ID", "2"))
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
