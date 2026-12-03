@@ -1,0 +1,96 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block content %}
+  <div id="content-main">
+    <p>
+      Select one vendor and a folder containing one CSV file and its product images.
+      Supported image formats are JPG, JPEG, PNG, GIF, and WEBP.
+      Images are matched to CSV rows alphabetically: image filenames are sorted A-Z,
+      and product rows are sorted by the <code>name</code> column. Make sure both
+      orders correspond, or images may be assigned to the wrong products.
+    </p>
+    <p>
+      The CSV must include <code>name</code>, <code>price</code>, and
+      <code>category</code> columns. Category values can be a unique leaf category
+      name, slug, or full path. Parent categories cannot be assigned to products.
+      In the starter taxonomy, <code>Apparel</code> and <code>Accessories</code> are
+      parents; <code>Tops</code>, <code>Bottoms</code>, <code>Bags</code>, and the
+      other starter children are currently valid leaf categories.
+      Optional columns: <code>sku</code>, <code>description</code>,
+      <code>stock_quantity</code>, <code>digital</code>, <code>shipping_weight</code>,
+      <code>shipping_length</code>, <code>shipping_width</code>,
+      <code>shipping_height</code>, <code>gender</code>, <code>base_colour</code>,
+      <code>season</code>, <code>year</code>, and <code>usage</code>.
+    </p>
+    <form method="post" enctype="multipart/form-data">
+      {% csrf_token %}
+      {{ form.non_field_errors }}
+      {% if category_issues %}
+        <div class="messagelist">
+          <div class="warning">
+            These CSV category values need attention. Correct each value below, or
+            create a category in the admin. Keep or select the product folder again
+            before submitting.
+          </div>
+        </div>
+        <datalist id="leaf-category-options">
+          {% for category in category_options %}
+            <option value="{{ category.full_path }}">{{ category.slug }}</option>
+          {% endfor %}
+        </datalist>
+        {% for issue in category_issues %}
+          <fieldset class="module aligned">
+            <h2>CSV row {{ issue.row_number }}: {{ issue.product_name }}</h2>
+            <div class="form-row">
+              <p>
+                Incoming category:
+                <code>{% if issue.value %}{{ issue.value }}{% else %}[blank]{% endif %}</code>
+              </p>
+              <p>{{ issue.reason }}</p>
+              <label for="category-override-{{ issue.row_number }}">
+                Option 1: Correct this row to an existing leaf category
+              </label>
+              <input
+                id="category-override-{{ issue.row_number }}"
+                name="category_override_{{ issue.row_number }}"
+                type="text"
+                list="leaf-category-options"
+                value="{% if issue.correction %}{{ issue.correction }}{% else %}{{ issue.value }}{% endif %}"
+              >
+              <div class="help">Choose a suggested full path or enter a unique leaf name, slug, or full path.</div>
+            </div>
+            {% if can_add_category %}
+              <div class="form-row">
+                <strong>Option 2:</strong>
+                <a href="{{ issue.create_category_url }}" target="_blank" rel="noopener">
+                  Create a new category in the admin
+                </a>
+                <div class="help">
+                  Choose an appropriate parent there, then return and enter the new leaf
+                  category name or full path above.
+                </div>
+              </div>
+            {% endif %}
+          </fieldset>
+        {% endfor %}
+      {% endif %}
+      <div class="form-row">
+        {{ form.vendor.errors }}
+        {{ form.vendor.label_tag }}
+        {{ form.vendor }}
+        <div class="help">{{ form.vendor.help_text }}</div>
+      </div>
+      <div class="form-row">
+        {{ form.product_files.errors }}
+        {{ form.product_files.label_tag }}
+        {{ form.product_files }}
+        <div class="help">{{ form.product_files.help_text }}</div>
+      </div>
+      <div class="submit-row">
+        <input type="submit" class="default" value="Import products">
+        <a href="{% url 'admin:store_product_changelist' %}">Cancel</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
