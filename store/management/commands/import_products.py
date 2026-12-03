@@ -16,6 +16,8 @@ Usage:
   python manage.py import_products products/products.csv
   python manage.py import_products products/products.csv --limit 500
   python manage.py import_products products/products.csv --wipe
+  python manage.py import_products --remove_products
+  python manage.py import_products --remove_products --dry-run
 """
 import csv
 from html.parser import HTMLParser
@@ -31,11 +33,17 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlparse
 
 import requests
+from allauth.account.models import EmailAddress
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
+from django.utils.crypto import get_random_string
 from django.utils.text import slugify
 
+from inventory.models import Vendor
+from store.cache import invalidate_catalog_cache
 from store.models import Category, Product
 
 REQUIRED_COLUMNS = {
@@ -93,6 +101,17 @@ def to_int(value):
 
 class Command(BaseCommand):
     help = "Import products (with category tree and images) from products.csv"
+
+    DEMO_VENDORS = tuple(
+        {
+            "full_name": f"Demo Vendor {number}",
+            "shop_name": f"Demo Vendor {number} Shop",
+            "email": f"demo-vendor-{number}@example.com",
+            "username": f"demo_vendor_{number}",
+            "shop_address": f"{number} Market Street",
+        }
+        for number in range(1, 6)
+    )
 
     def _confirm(self, message):
         if not sys.stdin.isatty():
@@ -324,7 +343,7 @@ class Command(BaseCommand):
             raise CommandError(f"Products archive did not provide the requested CSV: {csv_path}")
 
     def add_arguments(self, parser):
-        parser.add_argument("csv_path", help="Path to products.csv")
+        parser.add_argument("csv_path", nargs="?", help="Path to products.csv")
         parser.add_argument(
             "--images-dir",
             help="Directory containing {id}.jpg files under MEDIA_ROOT (default: <csv folder>/images)",
@@ -332,9 +351,17 @@ class Command(BaseCommand):
         parser.add_argument("--batch-size", type=int, default=1000)
         parser.add_argument("--limit", type=int, help="Only import the first N rows")
         parser.add_argument("--dry-run", action="store_true",
-                            help="Parse and validate only; write nothing, copy nothing")
+                            help="Validate only, or preview removals with --remove_products")
         parser.add_argument("--wipe", action="store_true",
-                            help="Delete all previously imported products (source_id set) first")
+                            help=(
+                                "Delete existing imported products, then reimport products from the CSV. "
+                                "Use --remove_products to delete without reimporting."
+                            ))
+        parser.add_argument(
+            "--remove_products",
+            action="store_true",
+            help="Remove imported products from the database without deleting image files",
+        )
 
     # ------------------------------------------------------------------ helpers
     def build_category_tree(self, rows):
@@ -359,8 +386,95 @@ class Command(BaseCommand):
             leaves[(master, sub, article)] = a
         return leaves
 
+    def _ensure_demo_vendors(self):
+        User = get_user_model()
+        vendors = []
+        credentials = []
+        with transaction.atomic():
+            for vendor_data in self.DEMO_VENDORS:
+                vendor, _ = Vendor.objects.get_or_create(
+                    shop_name=vendor_data["shop_name"],
+                    defaults={
+                        "full_name": vendor_data["full_name"],
+                        "email": vendor_data["email"],
+                        "shop_address": vendor_data["shop_address"],
+                    },
+                )
+                if vendor.email != vendor_data["email"]:
+                    raise CommandError(
+                        f"Demo vendor shop {vendor.shop_name!r} already exists with "
+                        "a different email address."
+                    )
+
+                if vendor.user_id is None:
+                    if User._default_manager.filter(
+                        Q(username=vendor_data["username"])
+                        | Q(email__iexact=vendor_data["email"])
+                    ).exists():
+                        raise CommandError(
+                            f"Cannot create demo vendor account {vendor_data['username']!r}: "
+                            "the username or email is already in use."
+                        )
+                    password = get_random_string(24)
+                    user = User._default_manager.create_user(
+                        username=vendor_data["username"],
+                        email=vendor_data["email"],
+                        password=password,
+                        first_name=vendor_data["full_name"],
+                    )
+                    EmailAddress.objects.update_or_create(
+                        user=user,
+                        email=vendor_data["email"],
+                        defaults={"verified": True, "primary": True},
+                    )
+                    vendor.user = user
+                    vendor.save(update_fields=["user"])
+                    credentials.append((vendor_data["username"], password))
+                elif vendor.user.is_staff:
+                    raise CommandError(
+                        f"Demo vendor {vendor.shop_name!r} is linked to a staff account; "
+                        "refusing to assign products to an administrator."
+                    )
+                vendors.append(vendor)
+
+        if credentials:
+            self.stdout.write(self.style.WARNING(
+                "New demo vendor credentials (save them now; passwords are shown only once):"
+            ))
+            for username, password in credentials:
+                self.stdout.write(f"  username: {username}  password: {password}")
+        return vendors
+
     # ------------------------------------------------------------------ main
     def handle(self, *args, **opts):
+        if settings.ENV_CONFIG == "prod":
+            raise CommandError("The import_products command is unavailable in production.")
+
+        if opts["remove_products"]:
+            imported_products = Product.objects.filter(source_id__isnull=False)
+            count = imported_products.count()
+            if opts["dry_run"]:
+                self.stdout.write(f"Dry run: {count} imported products would be removed")
+                return
+
+            imported_products.delete()
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Removed {count} imported products from the database. "
+                    "Product image files were not deleted."
+                )
+            )
+            invalidate_catalog_cache()
+            return
+
+        if not opts["csv_path"]:
+            raise CommandError("csv_path is required unless --remove_products is used")
+        dry = opts["dry_run"]
+        if not dry and not get_user_model()._default_manager.filter(is_superuser=True).exists():
+            raise CommandError(
+                "An administrator account is required before importing products. "
+                "First run `python manage.py createsuperuser`, then run this import again."
+            )
         csv_path = Path(opts["csv_path"]).expanduser()
         self._ensure_products_csv(csv_path)
         images_dir = Path(opts["images_dir"]).expanduser() if opts["images_dir"] else csv_path.parent / "images"
@@ -375,7 +489,6 @@ class Command(BaseCommand):
             raise CommandError(
                 f"Images directory must be inside MEDIA_ROOT ({media_root}): {images_dir}"
             ) from exc
-        dry = opts["dry_run"]
 
         # ---- read + validate CSV
         with open(csv_path, newline="", encoding="utf-8") as f:
@@ -407,9 +520,12 @@ class Command(BaseCommand):
 
         if dry:
             cats = {(r['master_category'], r['sub_category'], r['article_type']) for r in rows}
+            invalidate_catalog_cache()
             self.stdout.write(self.style.SUCCESS(
                 f"Dry run OK: {len(rows)} products, {len(cats)} leaf categories. Nothing written."))
             return
+
+        vendors = self._ensure_demo_vendors()
 
         # ---- optional wipe
         if opts["wipe"]:
@@ -426,23 +542,57 @@ class Command(BaseCommand):
             product.source_id: product
             for product in Product.objects.filter(source_id__isnull=False)
         }
+        vendor_indices = {int(row["id"]): index for index, row in enumerate(rows)}
         todo = [r for r in rows if int(r["id"]) not in existing_products]
         self.stdout.write(f"{len(existing_products)} already imported, {len(todo)} to import")
 
-        # Refresh image names for existing imports after the media path change.
-        image_updates = []
-        for r in rows:
+        # Refresh category and image references for existing imports.
+        existing_updates = []
+        update_fields = set()
+        category_updates = 0
+        image_updates = 0
+        for index, r in enumerate(rows):
             product = existing_products.get(int(r["id"]))
+            if not product:
+                continue
+
+            changed = False
+            vendor = vendors[index % len(vendors)]
+            sku = f"MNY-{int(r['id'])}"
+            if product.vendor_id != vendor.pk:
+                product.vendor = vendor
+                update_fields.add("vendor")
+                changed = True
+            if product.sku != sku:
+                product.sku = sku
+                update_fields.add("sku")
+                changed = True
+            category = leaves[(r["master_category"], r["sub_category"], r["article_type"])]
+            if product.category_id != category.pk:
+                product.category = category
+                category_updates += 1
+                update_fields.add("category")
+                changed = True
+
             image_file = images_dir / f"{r['id']}.jpg"
-            if product and image_file.is_file():
+            if image_file.is_file():
                 image_name = (image_path_prefix / image_file.name).as_posix()
                 if product.image.name != image_name:
                     product.image = image_name
-                    image_updates.append(product)
-        if image_updates:
+                    image_updates += 1
+                    update_fields.add("image")
+                    changed = True
+
+            if changed:
+                existing_updates.append(product)
+
+        if existing_updates:
             with transaction.atomic():
-                Product.objects.bulk_update(image_updates, ["image"])
-            self.stdout.write(f"Updated {len(image_updates)} existing image references")
+                Product.objects.bulk_update(existing_updates, sorted(update_fields))
+            if category_updates:
+                self.stdout.write(f"Updated {category_updates} existing product categories")
+            if image_updates:
+                self.stdout.write(f"Updated {image_updates} existing image references")
 
         # ---- bulk create products
         bs = opts["batch_size"]
@@ -450,6 +600,7 @@ class Command(BaseCommand):
         for start in range(0, len(todo), bs):
             batch = []
             for r in todo[start:start + bs]:
+                vendor_index = vendor_indices[int(r["id"])]
                 image_file = images_dir / f"{r['id']}.jpg"
                 has_img = image_file.is_file()
                 image_name = (
@@ -457,8 +608,11 @@ class Command(BaseCommand):
                 )
                 batch.append(Product(
                     source_id=int(r["id"]),
+                    vendor=vendors[vendor_index % len(vendors)],
+                    sku=f"MNY-{int(r['id'])}",
                     name=r["name"].strip()[:200],
                     price=to_decimal(r["price"]),
+                    stock_quantity=0,
                     digital=to_bool(r["digital"]),
                     image=image_name,
                     description=r["description"],

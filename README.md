@@ -1,171 +1,108 @@
 # E-Commerce
 
-A Django-based online storefront with a shopping cart, checkout flow, product catalog, order history, shipping quotes, and Stripe/Shippo integrations.
+A Django storefront with product search, cart and checkout, order history, reviews, and Stripe and Shippo integrations.
 
-This project is organized as a single Django app named `store` under the `ecommerce` project package. It includes user authentication with `django-allauth`, Google OAuth support, persistent cart and order records, and shipping/return label workflows.
+## Vendor inventory
 
-## Features
+Vendors are created by an administrator from **Vendors** in Django admin. Enter the
+vendor's name, shop name, email, and address; no Django user needs to be selected or
+created. The app emails a seven-day setup link to the vendor, who can create a password
+or continue with Google using that email address. Accepting the invitation verifies
+their email without another confirmation email. If an invitation expires or email
+delivery fails, administrators can resend it from the vendor list. Vendors can manage
+their inventory at <http://127.0.0.1:8000/inventory/> and, in the storefront, see only
+their own products. Vendor accounts do not have customer cart or checkout access.
 
-- Product catalog with category filtering and search
-- Shopping cart and order item management
-- Checkout flow with saved shipping addresses
-- Stripe payment intents for secure checkout
-- Shippo integration for live shipping rate quotes, purchase labels, and tracking updates
-- Order history and delivery status management
-- Return shipment quotes and label generation
-- Product review and rating feature
-- User account/profile pages
-- Admin-ready Django structure
+Every product must belong to a vendor. Administrators can add products from the
+Products page in Django admin, but must select a vendor; administrator accounts
+cannot own products. Vendors can manage only their own products.
 
-## Tech Stack
+Product categories are managed by administrators from **Categories** in Django
+admin. Migrations create starter categories under **Apparel** and **Accessories**;
+staff can add more categories there, and vendors can select leaf categories when
+adding or editing products. Existing products without a category remain valid, but
+new product forms require one. A category in use by products cannot be deleted.
+Product image selections are previewed locally and retained in the browser if form
+validation fails, then uploaded with the next submission.
 
-- Python
-- Django 5.1
-- SQLite (default local database)
-- django-allauth
-- Stripe
-- Shippo
-- Pillow for product images
-- pytest + pytest-django for tests
+Imported products receive a stable `MNY-{id}` SKU and an initial stock quantity of
+zero, in addition to the storefront's existing product, category, image, and shipping
+fields.
 
-## Repository Structure
-
-```text
-E-Commerce/
-├── ecommerce/
-│   ├── __init__.py
-│   ├── settings.py
-│   ├── urls.py
-│   ├── views.py
-│   ├── wsgi.py
-│   └── asgi.py
-├── store/
-│   ├── migrations/
-│   ├── templates/
-│   ├── __init__.py
-│   ├── admin.py
-│   ├── apps.py
-│   ├── forms.py
-│   ├── models.py
-│   ├── shippo.py
-│   ├── tests.py
-│   ├── urls.py
-│   └── views.py
-├── static/
-│   ├── css/
-│   ├── images/
-│   └── js/
-├── templates/
-│   └── admin/base_site.html
-├── .env.example
-├── .gitignore
-├── db.sqlite3
-├── manage.py
-├── pytest.ini
-├── requirements.txt
-└── README.md
-```
-
-## Main App Behavior
-
-The app uses the `store` Django app to handle storefront logic:
-
-- `store.views.store` renders the catalog and category pages.
-- `store.views.cart` and `store.views.checkout` manage cart and checkout views.
-- `store.views.updateItem` updates cart quantities via AJAX-style JSON requests.
-- `store.views.create_payment_intent` and `store.views.processOrder` power Stripe checkout.
-- `store.views.shipping_rates` fetches Shippo shipping rates for delivery.
-- `store.views.order_history` and `store.views.submit_review` handle account orders and product reviews.
-- `store.views.create_return_rates`, `purchase_return_label`, and `refresh_tracking` cover return labels and shipment monitoring.
-
-## Local Setup
-
-1. Clone the repository.
-2. Create and activate a virtual environment:
+## Setup
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-```
-
-3. Install dependencies:
-
-```bash
 pip install -r requirements.txt
-```
-
-4. Configure environment variables:
-
-```bash
 cp .env.example .env
 ```
 
-Then update `.env` with the values required for your local environment.
+On Linux, run `sudo apt install pkg-config libmysqlclient-dev build-essential` to install MySQL build tools and install MySQL or MariaDB client development headers before installing requirements; `mysqlclient` needs them to build.
 
-## Required Environment Variables
+Set `SECRET_KEY`, `ENV_CONFIG`, and the MySQL credentials in `.env`, then initialize the database and start the app. `ENV_CONFIG` accepts `dev`, `test`, or `prod`: development and production use MySQL by default, while tests use SQLite. In development, set `USE_SQLITE_IN_DEV=true` to use SQLite instead; this setting does not affect test or production database selection. Debug mode is enabled in development and tests, and disabled in production. The product importer is disabled in production.
 
-The project reads values from environment variables, including:
-
-- `SECRET_KEY`
-- `DEBUG`
-- `ALLOWED_HOSTS`
-- `GMAIL_ADDRESS`
-- `GMAIL_APP_PASSWORD`
-- `SHIPPO_API_TOKEN`
-- `SHIPPO_TEST_MODE`
-- `STRIPE_SECRET_KEY`
-- `STRIPE_PUBLISHABLE_KEY`
-- Google OAuth values such as `GOOGLE_OAUTH2_CLIENT_ID` and `GOOGLE_OAUTH2_CLIENT_SECRET`
-
-A sample configuration is available in `.env.example`.
-
-## Database and Migrations
-
-Initialize the database schema with:
+The storefront uses Redis to cache product and category catalog queries for 60
+seconds. Product, category, and review changes invalidate that catalog cache.
+Set `REDIS_URL` to your Redis connection URL (the default is
+`redis://127.0.0.1:6379/1`). Redis failures are logged and bypassed so the
+storefront continues querying the database. Tests use Django's in-memory cache
+and do not require a Redis server.
 
 ```bash
 python manage.py migrate
-```
-
-Create an admin user if needed:
-
-```bash
-python manage.py createsuperuser
-```
-
-## Running the App
-
-Start the development server:
-
-```bash
 python manage.py runserver
 ```
 
-Then open:
+Open <http://127.0.0.1:8000/>. Create an admin account with
+`python manage.py createsuperuser` before importing products or creating vendors.
 
-- http://127.0.0.1:8000/
-- Django admin: http://127.0.0.1:8000/admin/
+## Import products
 
-## Testing
-
-The repository includes Django tests covering Shippo/transaction helpers and core store logic. Run tests with:
+Product data and images are stored under `products/` (`MEDIA_ROOT`). The importer
+expects `products/products.csv` and an `images/` directory containing `{id}.jpg`
+files. Preview the import before writing to the database. A real import requires a
+superuser account and automatically creates five verified demo vendor accounts,
+then distributes imported products among them. The command prints each new
+vendor's username and randomly generated password once; save these credentials
+for testing. Re-running the import reuses the same vendor accounts and does not
+show their passwords again.
 
 ```bash
-pytest
+python manage.py import_products products/products.csv --dry-run
+python manage.py import_products products/products.csv
 ```
 
-or, for Django integration settings:
+If you have not created an administrator yet, run
+`python manage.py createsuperuser` first and then return to the import command.
+
+If the CSV is missing, the command interactively offers to download and extract the products archive (about 2.6 GB). Ensure you have enough disk space. You can also use:
 
 ```bash
-python manage.py test
+python manage.py import_products products/products.csv --limit 500
+python manage.py import_products products/products.csv --wipe
+python manage.py import_products --remove_products --dry-run
+python manage.py import_products --remove_products
 ```
 
-## Notes
+`--wipe` deletes previously imported products before importing; `--remove_products` deletes imported products without reimporting. Neither option removes image files.
 
-- The default database is SQLite, so this repo is suitable for local development and demos.
-- For production, configure secure environment variables and consider switching to a production-grade database and deployment setup.
-- Google OAuth, email delivery, Stripe, and Shippo all depend on valid service credentials being configured in the environment.
+## Tests
 
-## Credits
+Tests are blocked unless `ENV_CONFIG=test`.
 
-This project is a Django e-commerce application inspired by classic online storefront patterns, with shipping and checkout features suitable for a demo or small commerce deployment.
+```bash
+ENV_CONFIG=test pytest
+```
+
+## Production logs
+
+The `ecommerce` systemd service sends application and Gunicorn output to the
+journal. Unhandled application exceptions are logged with their traceback.
+The service runs as `wizard`; deployment grants that user read/write access to
+the media directory while allowing Nginx (`www-data`) to read product media.
+
+```bash
+sudo journalctl -u ecommerce.service -f
+sudo journalctl -u ecommerce.service --since "1 hour ago"
+```

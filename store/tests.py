@@ -9,18 +9,28 @@ from types import SimpleNamespace
 
 from django.contrib import admin
 from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
 
 import stripe
+from allauth.account.models import EmailAddress
+from PIL import Image
 
-from .admin import OrderAdmin, ProductAdmin
+from ecommerce.middleware import ExceptionLoggingMiddleware
+from .admin import CategoryAdmin, OrderAdmin, ProductAdmin
+from .cache import get_catalog_products
 from .forms import SearchForm
-from .models import Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
+from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
 from .management.commands.import_products import Command
+from inventory.models import Vendor
+from ecommerce.test_runner import TestEnvironmentRunner as EnvironmentTestRunner
 from .shippo import (
     InvalidParcelError,
     ShippoClient,
@@ -32,6 +42,21 @@ from .shippo import (
     serialize_rates,
     transaction_fields,
 )
+
+
+def create_test_product(**fields):
+    fields.setdefault(
+        "vendor",
+        Vendor.objects.get_or_create(
+            shop_name="Test Vendor Shop",
+            defaults={
+                "full_name": "Test Vendor",
+                "email": "test-vendor@example.com",
+                "shop_address": "1 Test Street",
+            },
+        )[0],
+    )
+    return Product.objects.create(**fields)
 
 
 class ShippoClientTests(TestCase):
@@ -264,7 +289,7 @@ class ShippoClientTests(TestCase):
     def test_order_parcels_skips_digital_items_and_builds_each_physical_parcel(self):
         customer = Customer.objects.create()
         order = Order.objects.create(customer=customer)
-        physical = Product.objects.create(
+        physical = create_test_product(
             name="Physical",
             price=Decimal("10.00"),
             shipping_weight=Decimal("1.25"),
@@ -272,7 +297,7 @@ class ShippoClientTests(TestCase):
             shipping_width=Decimal("8.00"),
             shipping_height=Decimal("2.00"),
         )
-        digital = Product.objects.create(name="Digital", price=Decimal("5.00"), digital=True)
+        digital = create_test_product(name="Digital", price=Decimal("5.00"), digital=True)
         OrderItem.objects.create(order=order, product=physical, quantity=2)
         OrderItem.objects.create(order=order, product=digital, quantity=1)
         OrderItem.objects.create(order=order, product=None, quantity=1)
@@ -291,7 +316,7 @@ class ShippoClientTests(TestCase):
     def test_order_parcels_rejects_missing_dimensions_and_invalid_quantity(self):
         customer = Customer.objects.create()
         order = Order.objects.create(customer=customer)
-        product = Product.objects.create(name="Unpacked", price=Decimal("10.00"))
+        product = create_test_product(name="Unpacked", price=Decimal("10.00"))
         item = OrderItem.objects.create(order=order, product=product, quantity=1)
 
         with self.assertRaisesMessage(InvalidParcelError, "Shipping weight and dimensions are required for Unpacked."):
@@ -306,6 +331,22 @@ class ShippoClientTests(TestCase):
         item.save()
         with self.assertRaisesMessage(InvalidParcelError, "A valid quantity is required for Unpacked."):
             order_parcels(order)
+
+
+class ExceptionLoggingMiddlewareTests(TestCase):
+    def test_unhandled_exception_is_logged_with_traceback(self):
+        middleware = ExceptionLoggingMiddleware(lambda request: None)
+        request = SimpleNamespace(method="GET", path="/broken")
+
+        try:
+            raise RuntimeError("test failure")
+        except RuntimeError as exception:
+            with self.assertLogs("ecommerce.exceptions", level="ERROR") as logs:
+                middleware.process_exception(request, exception)
+
+        self.assertIn("Unhandled exception for GET /broken", logs.output[0])
+        self.assertIn("Traceback (most recent call last)", logs.output[0])
+        self.assertIn("RuntimeError: test failure", logs.output[0])
 
 
 class ProductImportCommandTests(TestCase):
@@ -491,21 +532,103 @@ class ProductImportCommandTests(TestCase):
                 writer = csv.DictWriter(csv_file, fieldnames=columns)
                 writer.writeheader()
                 writer.writerow(row)
+                for source_id in range(43, 48):
+                    writer.writerow({**row, "id": str(source_id), "name": f"Test product {source_id}"})
 
-            Product.objects.create(
+            create_test_product(
                 name="Test product",
                 price=Decimal("12.50"),
                 source_id=42,
                 image="products/42.jpg",
             )
+            User.objects.create_superuser(
+                username="import-admin",
+                email="import-admin@example.com",
+                password="Admin-password-123!",
+            )
+            output = io.StringIO()
             with override_settings(MEDIA_ROOT=media_root):
-                call_command("import_products", str(csv_path))
+                call_command("import_products", str(csv_path), stdout=output)
 
             product = Product.objects.get(source_id=42)
             self.assertEqual(product.image.name, "images/42.jpg")
+            self.assertEqual(product.category.full_path, "Clothing > Tops > Shirt")
+            self.assertEqual(product.sku, "MNY-42")
+            self.assertEqual(product.stock_quantity, 0)
+            self.assertEqual(product.vendor.shop_name, "Demo Vendor 1 Shop")
             self.assertTrue((media_root / product.image.name).is_file())
             self.assertFalse((media_root / "products" / "42.jpg").exists())
-            self.assertEqual(Product.objects.filter(source_id=42).count(), 1)
+            self.assertEqual(Product.objects.filter(source_id__range=(42, 47)).count(), 6)
+            self.assertEqual(
+                set(
+                    Product.objects.filter(source_id__range=(42, 47))
+                    .values_list("vendor__shop_name", flat=True)
+                ),
+                {f"Demo Vendor {number} Shop" for number in range(1, 6)},
+            )
+            self.assertEqual(
+                Vendor.objects.filter(shop_name__startswith="Demo Vendor").count(),
+                5,
+            )
+            demo_users = User.objects.filter(username__startswith="demo_vendor_")
+            self.assertEqual(demo_users.count(), 5)
+            self.assertEqual(
+                EmailAddress.objects.filter(user__in=demo_users, verified=True).count(),
+                5,
+            )
+            self.assertIn("password:", output.getvalue())
+
+    def test_import_requires_an_admin_account_before_creating_vendors(self):
+        with self.assertRaisesMessage(CommandError, "python manage.py createsuperuser"):
+            call_command("import_products", "products.csv")
+        self.assertFalse(Vendor.objects.exists())
+
+
+class RemoveImportedProductsOptionTests(TestCase):
+    def test_removes_imported_products_but_preserves_other_products_and_image_files(self):
+        imported = create_test_product(
+            name="Imported product",
+            price=Decimal("12.50"),
+            source_id=42,
+            image="images/42.jpg",
+        )
+        create_test_product(
+            name="Manually added product",
+            price=Decimal("8.50"),
+        )
+
+        with TemporaryDirectory() as temp_dir:
+            media_root = Path(temp_dir)
+            image_path = media_root / "images" / "42.jpg"
+            image_path.parent.mkdir()
+            image_path.write_bytes(b"test image")
+
+            with override_settings(MEDIA_ROOT=media_root):
+                call_command("import_products", "--remove_products")
+
+            self.assertFalse(Product.objects.filter(pk=imported.pk).exists())
+            self.assertTrue(Product.objects.filter(name="Manually added product").exists())
+            self.assertTrue(image_path.is_file())
+
+    def test_dry_run_does_not_remove_imported_products(self):
+        product = create_test_product(
+            name="Imported product",
+            price=Decimal("12.50"),
+            source_id=42,
+        )
+        output = io.StringIO()
+
+        call_command("import_products", "--remove_products", "--dry-run", stdout=output)
+
+        self.assertIn("1 imported products would be removed", output.getvalue())
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+
+    def test_import_requires_csv_path_without_remove_option(self):
+        with self.assertRaisesMessage(
+            CommandError,
+            "csv_path is required unless --remove_products is used",
+        ):
+            call_command("import_products")
 
 
 class StoreModelTests(TestCase):
@@ -516,10 +639,11 @@ class StoreModelTests(TestCase):
             name="Test Customer",
             email="customer@example.com",
         )
-        self.product = Product.objects.create(
+        self.category = Category.objects.get(slug="accessories")
+        self.product = create_test_product(
             name="Canvas Bag",
             price=Decimal("12.50"),
-            category="Accessories",
+            category=self.category,
         )
         self.order = Order.objects.create(customer=self.customer)
 
@@ -534,9 +658,35 @@ class StoreModelTests(TestCase):
     def test_product_without_image_has_empty_image_url(self):
         self.assertEqual(self.product.imageURL, "")
 
+    def test_product_image_is_written_to_media_root(self):
+        with TemporaryDirectory() as media_root:
+            with override_settings(MEDIA_ROOT=media_root):
+                image_buffer = io.BytesIO()
+                Image.new("RGB", (1, 1), color="red").save(image_buffer, format="PNG")
+                image_contents = image_buffer.getvalue()
+
+                self.product.image.save(
+                    "test-product.png",
+                    ContentFile(image_contents),
+                    save=True,
+                )
+
+                image_path = Path(media_root) / self.product.image.name
+                self.assertTrue(image_path.is_file())
+                self.assertEqual(image_path.read_bytes(), image_contents)
+
+    def test_product_requires_a_vendor(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(
+                    name="Unassigned product",
+                    price=Decimal("10.00"),
+                    vendor=None,
+                )
+
     def test_order_totals_sum_item_quantities_and_prices(self):
         OrderItem.objects.create(order=self.order, product=self.product, quantity=2)
-        second_product = Product.objects.create(name="Cap", price=Decimal("7.25"))
+        second_product = create_test_product(name="Cap", price=Decimal("7.25"))
         OrderItem.objects.create(order=self.order, product=second_product, quantity=3)
 
         self.assertEqual(self.order.get_cart_items, 5)
@@ -609,24 +759,33 @@ class StoreModelTests(TestCase):
 
 class StoreViewTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.user = User.objects.create_user(
             username="shopper",
             email="shopper@example.com",
             password="secure-pass",
         )
-        self.bag = Product.objects.create(
+        self.accessories = Category.objects.get(slug="accessories")
+        self.bags = Category.objects.get(slug="accessories-bags")
+        self.bag_category = Category.objects.create(
+            name="Backpacks",
+            slug="accessories-bags-backpacks",
+            parent=self.bags,
+        )
+        self.watch_category = Category.objects.get(slug="accessories-watches")
+        self.bag = create_test_product(
             name="Canvas Bag",
             price=Decimal("12.50"),
-            category="Accessories",
+            category=self.bag_category,
             shipping_weight=Decimal("1.00"),
             shipping_length=Decimal("12.00"),
             shipping_width=Decimal("10.00"),
             shipping_height=Decimal("2.00"),
         )
-        self.watch = Product.objects.create(
+        self.watch = create_test_product(
             name="Classic Watch",
             price=Decimal("40.00"),
-            category="Watches",
+            category=self.watch_category,
             shipping_weight=Decimal("0.50"),
             shipping_length=Decimal("8.00"),
             shipping_width=Decimal("6.00"),
@@ -678,33 +837,72 @@ class StoreViewTests(TestCase):
         self.assertTemplateUsed(response, "store/store.html")
         self.assertEqual(set(response.context["products"]), {self.bag, self.watch})
         self.assertEqual(response.context["cartItems"], 0)
-        self.assertCountEqual(response.context["categories"], ["Accessories", "Watches"])
+        self.assertCountEqual(
+            response.context["categories"],
+            [self.bag_category, self.watch_category],
+        )
+        self.assertNotContains(response, 'id="categories"')
+        self.assertNotContains(response, 'class="category-browser"')
         self.assertFalse(Customer.objects.exists())
         self.assertContains(response, 'class="product-description" hidden')
         self.assertContains(response, "View")
+        self.assertContains(response, f'href="{reverse("categories")}"')
         self.assertEqual(
             response.content.count(
                 f'data-description-target="product-description-{self.bag.pk}"'.encode()
             ),
             2,
         )
-        self.assertContains(response, f'href="{reverse("order_history")}"')
+        self.assertContains(response, 'href="/accounts/google/login/">Sign in</a>')
 
     def test_store_filters_products_by_category(self):
-        response = self.client.get(reverse("store"), {"category": "Watches"})
+        response = self.client.get(
+            reverse("store"),
+            {"category": self.watch_category.slug},
+        )
 
         self.assertEqual(list(response.context["products"]), [self.watch])
-        self.assertEqual(response.context["selected_category"], "Watches")
+        self.assertEqual(response.context["selected_category"], self.watch_category.slug)
 
-    def test_category_menu_links_to_store_from_order_history(self):
+    def test_categories_page_lists_product_categories_and_links_to_filtered_store(self):
+        response = self.client.get(reverse("categories"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "store/categories.html")
+        self.assertEqual(
+            list(response.context["categories"]),
+            [self.bag_category, self.watch_category],
+        )
+        self.assertContains(response, "Browse categories")
+        self.assertContains(
+            response,
+            f'href="{reverse("store")}?category=accessories-bags-backpacks">',
+        )
+        self.assertContains(response, "Accessories &gt; Bags")
+        self.assertContains(response, "Backpacks")
+        self.assertFalse(Customer.objects.exists())
+
+    def test_account_menu_links_to_profile_and_order_history(self):
         self.client.force_login(self.user)
 
         response = self.client.get(reverse("order_history"))
 
         self.assertContains(
             response,
-            f'href="{reverse("store")}?category=Accessories">Accessories</a>',
+            f'href="{reverse("categories")}"',
         )
+        self.assertContains(response, f'href="{reverse("account_profile")}">My account</a>')
+        self.assertContains(response, f'href="{reverse("order_history")}">My orders</a>')
+        self.assertContains(response, f'href="{reverse("store")}">Shop all</a>')
+        self.assertNotContains(response, "More navigation options")
+        self.assertNotContains(response, "Contact us")
+
+    def test_account_menu_offers_sign_in_for_anonymous_users(self):
+        response = self.client.get(reverse("store"))
+
+        self.assertContains(response, 'aria-label="Account menu"')
+        self.assertContains(response, 'href="/accounts/google/login/">Sign in</a>')
+        self.assertNotContains(response, f'href="{reverse("order_history")}">My orders</a>')
 
     def test_authenticated_store_creates_customer_and_open_order(self):
         self.client.force_login(self.user)
@@ -798,7 +996,7 @@ class StoreViewTests(TestCase):
                 zipcode="62701",
             )
         order = Order.objects.create(customer=customer)
-        ebook = Product.objects.create(
+        ebook = create_test_product(
             name="E-book",
             price=Decimal("8.00"),
             digital=True,
@@ -831,6 +1029,35 @@ class StoreViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.context["products"]), {self.bag, self.watch})
+
+    def test_catalog_cache_is_reused_and_invalidated_after_product_changes(self):
+        self.assertEqual(len(get_catalog_products()), 2)
+        with self.assertNumQueries(0):
+            self.assertEqual(len(get_catalog_products()), 2)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.bag.name = "Updated Canvas Bag"
+            self.bag.save(update_fields=["name"])
+
+        products = get_catalog_products()
+        self.assertIn("Updated Canvas Bag", {product.name for product in products})
+
+    def test_catalog_cache_is_invalidated_after_review_changes(self):
+        get_catalog_products()
+        customer = Customer.objects.create(user=self.user)
+        order = Order.objects.create(customer=customer, complete=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            ProductReview.objects.create(
+                product=self.bag,
+                customer=customer,
+                order=order,
+                rating=4,
+                message="Well made",
+            )
+
+        bag = next(product for product in get_catalog_products() if product.pk == self.bag.pk)
+        self.assertEqual(bag.average_rating, 4)
+        self.assertEqual(bag.latest_review.message, "Well made")
 
     def test_order_history_groups_completed_orders_by_status(self):
         self.client.force_login(self.user)
@@ -974,7 +1201,7 @@ class StoreViewTests(TestCase):
         self.client.force_login(self.user)
         customer = Customer.objects.create(user=self.user)
         order = Order.objects.create(customer=customer)
-        product = Product.objects.create(name="Sticker", price=Decimal("0.10"), digital=True)
+        product = create_test_product(name="Sticker", price=Decimal("0.10"), digital=True)
         OrderItem.objects.create(order=order, product=product, quantity=1)
         shipping = self.add_shipping_quote(order, amount="0.00")
         shipping.rates[0]["object_id"] = "no_shipping_required"
@@ -1384,7 +1611,7 @@ class StoreViewTests(TestCase):
         self.client.force_login(self.user)
         customer = Customer.objects.create(user=self.user)
         order = Order.objects.create(customer=customer)
-        digital_product = Product.objects.create(
+        digital_product = create_test_product(
             name="E-book",
             price=Decimal("8.00"),
             digital=True,
@@ -1424,7 +1651,7 @@ class StoreViewTests(TestCase):
         self.assertEqual(empty_body.status_code, 400)
         self.assertEqual(empty_body.json()["error"], "Your cart is empty.")
 
-        unpacked = Product.objects.create(name="Unpacked", price=Decimal("10.00"))
+        unpacked = create_test_product(name="Unpacked", price=Decimal("10.00"))
         OrderItem.objects.create(order=order, product=unpacked, quantity=1)
         invalid_parcel = self.client.post(
             reverse("shipping_rates"),
@@ -1906,7 +2133,7 @@ class StoreViewTests(TestCase):
         self.assertEqual(missing.status_code, 404)
 
         digital_order = Order.objects.create(customer=customer, complete=True)
-        digital = Product.objects.create(name="E-book", price=Decimal("8.00"), digital=True)
+        digital = create_test_product(name="E-book", price=Decimal("8.00"), digital=True)
         OrderItem.objects.create(order=digital_order, product=digital, quantity=1)
         digital_shipping = self.add_shipping_quote(digital_order)
         no_physical_return = self.client.post(
@@ -1952,7 +2179,7 @@ class StoreViewTests(TestCase):
         self.client.force_login(self.user)
         customer = Customer.objects.create(user=self.user)
         order = Order.objects.create(customer=customer, complete=True)
-        unpacked = Product.objects.create(name="Unpacked", price=Decimal("10.00"))
+        unpacked = create_test_product(name="Unpacked", price=Decimal("10.00"))
         OrderItem.objects.create(order=order, product=unpacked, quantity=1)
         shipping = ShippingModel.objects.create(customer=customer, order=order, address="1 Main Street")
 
@@ -2165,7 +2392,7 @@ class AuthenticationAndAccountTests(TestCase):
         self.client.force_login(self.user)
         customer = Customer.objects.create(user=self.user)
         order = Order.objects.create(customer=customer)
-        product = Product.objects.create(name="Book", price=Decimal("8.00"))
+        product = create_test_product(name="Book", price=Decimal("8.00"))
         OrderItem.objects.create(order=order, product=product, quantity=3)
 
         response = self.client.get(reverse("account_profile"))
@@ -2191,17 +2418,18 @@ class AuthenticationAndAccountTests(TestCase):
 
 class AdminTests(TestCase):
     def setUp(self):
-        self.product = Product.objects.create(
+        self.product = create_test_product(
             name="Admin Test Product",
             price=Decimal("15.00"),
-            category="Test",
+            category=Category.objects.create(name="Test", slug="test"),
         )
 
     def test_store_models_are_registered_with_admin(self):
-        for model in (Customer, Product, Order, OrderItem, ShippingModel):
+        for model in (Category, Customer, Product, Order, OrderItem, ShippingModel):
             with self.subTest(model=model):
                 self.assertIn(model, admin.site._registry)
 
+        self.assertIsInstance(admin.site._registry[Category], CategoryAdmin)
         product_admin = admin.site._registry[Product]
         self.assertIsInstance(product_admin, ProductAdmin)
         self.assertIn("name", product_admin.search_fields)
@@ -2210,11 +2438,92 @@ class AdminTests(TestCase):
             "",
         )
         product_with_image = SimpleNamespace(
-            image=SimpleNamespace(url="/images/product.jpg"),
+            image=SimpleNamespace(
+                name="product.jpg",
+                storage=SimpleNamespace(exists=lambda name: True),
+                url="/images/product.jpg",
+            ),
         )
         self.assertEqual(
             product_admin.image_preview(product_with_image),
-            '<img src="/images/product.jpg" style="width: 100px;"/>',
+            '<img src="/images/product.jpg" style="width: 100px;" alt="Product image preview"/>',
+        )
+        missing_image = SimpleNamespace(
+            image=SimpleNamespace(
+                name="missing.jpg",
+                storage=SimpleNamespace(exists=lambda name: False),
+                url="/images/missing.jpg",
+            ),
+        )
+        self.assertEqual(product_admin.image_preview(missing_image), "")
+
+    def test_admin_product_form_loads_image_draft_script(self):
+        admin_user = User.objects.create_superuser(
+            username="image-admin",
+            email="image-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+
+        response = self.client.get(reverse("admin:store_product_add"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "js/product_image_draft.js")
+        list_response = self.client.get(reverse("admin:store_product_changelist"))
+        self.assertEqual(list_response.status_code, 200)
+        self.assertContains(list_response, "js/product_image_draft.js")
+
+    def test_starter_category_taxonomy_is_seeded(self):
+        apparel = Category.objects.get(slug="apparel")
+        accessories = Category.objects.get(slug="accessories")
+
+        self.assertSetEqual(
+            set(apparel.children.values_list("name", flat=True)),
+            {"Tops", "Bottoms", "Dresses", "Outerwear"},
+        )
+        self.assertSetEqual(
+            set(accessories.children.values_list("name", flat=True)),
+            {"Bags", "Watches", "Other accessories"},
+        )
+
+    def test_category_in_use_by_a_product_cannot_be_deleted(self):
+        with self.assertRaises(ProtectedError):
+            self.product.category.delete()
+
+    def test_admin_can_create_a_category_under_a_parent(self):
+        admin_user = User.objects.create_superuser(
+            username="category-admin",
+            email="category-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+        parent = Category.objects.get(slug="apparel")
+
+        response = self.client.post(
+            reverse("admin:store_category_add"),
+            {"name": "Footwear", "slug": "", "parent": str(parent.pk), "_save": "Save"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        category = Category.objects.get(name="Footwear", parent=parent)
+        self.assertEqual(category.slug, "apparel-footwear")
+
+    def test_admin_product_form_requires_a_leaf_category(self):
+        admin_user = User.objects.create_superuser(
+            username="product-admin",
+            email="product-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+
+        response = self.client.get(reverse("admin:store_product_add"))
+
+        self.assertEqual(response.status_code, 200)
+        category_field = response.context["adminform"].form.fields["category"]
+        self.assertTrue(category_field.required)
+        self.assertTrue(category_field.queryset.exists())
+        self.assertTrue(
+            all(category.children.count() == 0 for category in category_field.queryset)
         )
 
     def test_admin_site_labels_are_configured(self):
@@ -2228,18 +2537,62 @@ class AdminTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIn(reverse("admin:login"), response.url)
 
+    @override_settings(ENV_CONFIG="dev")
+    def test_django_test_runner_rejects_non_test_environment(self):
+        with self.assertRaisesMessage(
+            CommandError, "Tests can only run when ENV_CONFIG=test."
+        ):
+            EnvironmentTestRunner(verbosity=0).run_tests([])
+
+    def test_runserver_is_disabled_in_test_environment(self):
+        with self.assertRaisesMessage(
+            CommandError,
+            "The development server cannot run when ENV_CONFIG=test.",
+        ):
+            call_command("runserver", "--skip-checks")
+
     def test_superuser_can_manage_products(self):
         staff_user = User.objects.create_superuser(
             username="store-admin",
             email="admin@example.com",
             password="secure-pass",
         )
+        Vendor.objects.create(
+            user=staff_user,
+            full_name="Admin Vendor",
+            shop_name="Admin Vendor Shop",
+            email="admin-vendor@example.com",
+            shop_address="1 Admin Street",
+        )
         self.client.force_login(staff_user)
 
         response = self.client.get(reverse("admin:store_product_changelist"))
+        add_response = self.client.get(reverse("admin:store_product_add"))
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Admin Test Product")
+        self.assertEqual(add_response.status_code, 200)
+        vendor_field = add_response.context["adminform"].form.fields["vendor"]
+        self.assertTrue(vendor_field.required)
+        self.assertIn(self.product.vendor, vendor_field.queryset)
+        self.assertFalse(vendor_field.queryset.filter(user=staff_user).exists())
+        self.assertNotIn("source_id", add_response.context["adminform"].form.fields)
+        self.assertNotIn("is_synthetic", add_response.context["adminform"].form.fields)
+        self.assertContains(add_response, "required")
+
+        edit_response = self.client.get(
+            reverse("admin:store_product_change", args=[self.product.pk])
+        )
+        readonly_fields = edit_response.context["adminform"].readonly_fields
+        self.assertIn("source_id", readonly_fields)
+        self.assertIn("is_synthetic", readonly_fields)
+
+    @override_settings(ENV_CONFIG="prod")
+    def test_import_command_is_disabled_in_production(self):
+        with self.assertRaisesMessage(
+            CommandError, "unavailable in production"
+        ):
+            call_command("import_products", "--remove_products", "--dry-run")
 
     @patch.object(OrderAdmin, "message_user")
     @patch("store.admin.ShippoClient.create_transaction")
