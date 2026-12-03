@@ -31,6 +31,7 @@ from .forms import SearchForm
 from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
 from .management.commands.import_products import Command
 from inventory.models import Vendor
+from .product_sku import generate_product_sku
 from ecommerce.test_runner import TestEnvironmentRunner as EnvironmentTestRunner
 from .shippo import (
     InvalidParcelError,
@@ -2471,7 +2472,9 @@ class AdminTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "js/product_image_draft.js")
         self.assertContains(response, "js/product_shipping_requirements.js")
+        self.assertNotContains(response, 'name="sku"')
         product_form = response.context["adminform"].form
+        self.assertNotIn("sku", product_form.fields)
         for field in ProductAdminForm.SHIPPING_FIELDS:
             with self.subTest(field=field):
                 self.assertTrue(product_form.fields[field].required)
@@ -2479,6 +2482,61 @@ class AdminTests(TestCase):
         self.assertEqual(list_response.status_code, 200)
         self.assertContains(list_response, "js/product_image_draft.js")
         self.assertContains(list_response, reverse("admin:store_product_import"))
+
+        self.product.sku = "EXISTING-ADMIN-SKU"
+        self.product.save(update_fields=["sku"])
+        edit_response = self.client.get(
+            reverse("admin:store_product_change", args=[self.product.pk])
+        )
+        self.assertEqual(edit_response.status_code, 200)
+        self.assertContains(edit_response, "EXISTING-ADMIN-SKU")
+        self.assertNotContains(edit_response, 'name="sku"')
+
+    def test_admin_add_generates_a_sku_from_product_details(self):
+        product = Product(
+            name="Admin Test Product",
+            vendor=self.product.vendor,
+            price=Decimal("15.00"),
+            category=self.product.category,
+            base_colour="Dark Blue",
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("8.00"),
+            shipping_length=Decimal("12.00"),
+        )
+
+        admin.site._registry[Product].save_model(None, product, None, change=False)
+
+        self.assertEqual(
+            product.sku,
+            "ADMIN-TEST-PRODUCT-TEST-W10H8L12-DARK-BLUE-001",
+        )
+
+    def test_sku_sequence_and_name_truncation(self):
+        product = Product(
+            name="A Product Name",
+            vendor=self.product.vendor,
+            price=Decimal("15.00"),
+            category=self.product.category,
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("8.00"),
+            shipping_length=Decimal("12.00"),
+        )
+        first_sku = generate_product_sku(product)
+        Product.objects.create(
+            name=product.name,
+            vendor=product.vendor,
+            price=product.price,
+            category=product.category,
+            sku=first_sku,
+            shipping_width=product.shipping_width,
+            shipping_height=product.shipping_height,
+            shipping_length=product.shipping_length,
+        )
+
+        self.assertEqual(generate_product_sku(product), first_sku[:-3] + "002")
+
+        product.name = "A" * 200
+        self.assertLessEqual(len(generate_product_sku(product)), 64)
 
     def test_shipping_dimensions_are_required_for_physical_products_only(self):
         common_data = {
@@ -2536,10 +2594,10 @@ class AdminTests(TestCase):
         csv_file = SimpleUploadedFile(
             "products.csv",
             (
-                "name,price,category,description,shipping_weight,"
+                "name,price,category,sku,description,shipping_weight,"
                 "shipping_length,shipping_width,shipping_height\n"
-                "Zulu Coat,25.00,test,Coat,1.00,10,8,2\n"
-                "Alpha Bag,10.00,test,Bag,1.50,12,10,3\n"
+                "Zulu Coat,25.00,test,CUSTOM-ZULU,Coat,1.00,10,8,2\n"
+                "Alpha Bag,10.00,test,,Bag,1.50,12,10,3\n"
             ).encode(),
             content_type="text/csv",
         )
@@ -2566,6 +2624,11 @@ class AdminTests(TestCase):
         self.assertEqual(imported["Alpha Bag"].image.name, "a-bag.png")
         self.assertEqual(imported["Zulu Coat"].image.name, "z-coat.png")
         self.assertEqual(imported["Alpha Bag"].vendor, vendor)
+        self.assertEqual(
+            imported["Alpha Bag"].sku,
+            "ALPHA-BAG-TEST-W10H3L12-001",
+        )
+        self.assertEqual(imported["Zulu Coat"].sku, "CUSTOM-ZULU")
 
     def test_admin_import_rejects_mismatched_images_without_creating_products(self):
         admin_user = User.objects.create_superuser(
@@ -2679,6 +2742,7 @@ class AdminTests(TestCase):
         self.assertEqual(response.status_code, 302)
         product = Product.objects.get(name="Digital Item")
         self.assertTrue(product.digital)
+        self.assertEqual(product.sku, "DIGITAL-ITEM-TEST-DIGITAL-001")
         for field in ProductAdminForm.SHIPPING_FIELDS:
             with self.subTest(field=field):
                 self.assertIsNone(getattr(product, field))

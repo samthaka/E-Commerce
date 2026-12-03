@@ -25,7 +25,11 @@
       Other optional columns: <code>sku</code>, <code>description</code>,
       <code>stock_quantity</code>, <code>digital</code>, <code>gender</code>,
       <code>base_colour</code>, <code>season</code>, <code>year</code>, and
-      <code>usage</code>.
+      <code>usage</code>. A blank <code>sku</code> is generated as
+      <code>NAME-CATEGORY-SIZE-COLOR-SEQUENCE</code>. Size uses packed width, height,
+      and length in inches (digital products use <code>DIGITAL</code>); blank colors
+      are omitted. The name is shortened as needed to fit the 64-character SKU limit,
+      and the sequence distinguishes otherwise identical SKUs. Supplied SKUs are kept.
     </p>
     <form method="post" enctype="multipart/form-data">
       {% csrf_token %}

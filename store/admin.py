@@ -3,7 +3,7 @@ from urllib.parse import urlencode
 from django.contrib import admin
 from django.contrib import messages
 from django import forms
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Q
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
@@ -17,6 +17,7 @@ from .product_import import (
     ProductImportError,
     import_products_from_uploads,
 )
+from .product_sku import generate_product_sku, validate_product_sku_components
 
 from django.utils.html import format_html
 
@@ -94,16 +95,35 @@ class ProductAdminForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
-        if cleaned_data.get("digital"):
-            return cleaned_data
+        is_digital = cleaned_data.get("digital")
+        if not is_digital:
+            for field_name in self.SHIPPING_FIELDS:
+                value = cleaned_data.get(field_name)
+                if value is not None and value <= 0:
+                    self.add_error(
+                        field_name,
+                        "Enter a value greater than zero to support shipping labels.",
+                    )
 
-        for field_name in self.SHIPPING_FIELDS:
-            value = cleaned_data.get(field_name)
-            if value is not None and value <= 0:
-                self.add_error(
-                    field_name,
-                    "Enter a value greater than zero to support shipping labels.",
-                )
+        shipping_values_valid = is_digital or all(
+            cleaned_data.get(field_name) is not None
+            and cleaned_data[field_name] > 0
+            for field_name in self.SHIPPING_FIELDS
+        )
+        if self.instance._state.adding and shipping_values_valid:
+            product = Product(
+                name=cleaned_data.get("name"),
+                category=cleaned_data.get("category"),
+                digital=is_digital,
+                base_colour=cleaned_data.get("base_colour"),
+                shipping_width=cleaned_data.get("shipping_width"),
+                shipping_height=cleaned_data.get("shipping_height"),
+                shipping_length=cleaned_data.get("shipping_length"),
+            )
+            try:
+                validate_product_sku_components(product)
+            except ValidationError as exc:
+                self.add_error(None, exc)
         return cleaned_data
 
 
@@ -200,13 +220,13 @@ class ProductAdmin(admin.ModelAdmin):
     def get_exclude(self, request, obj=None):
         exclude = super().get_exclude(request, obj) or ()
         if obj is None:
-            return (*exclude, "source_id", "is_synthetic")
+            return (*exclude, "source_id", "is_synthetic", "sku")
         return exclude
 
     def get_readonly_fields(self, request, obj=None):
         readonly_fields = (*super().get_readonly_fields(request, obj), "image_preview")
         if obj is not None:
-            return (*readonly_fields, "source_id", "is_synthetic")
+            return (*readonly_fields, "source_id", "is_synthetic", "sku")
         return readonly_fields
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
@@ -226,6 +246,11 @@ class ProductAdmin(admin.ModelAdmin):
                 Q(children__isnull=True) | Q(pk=obj.category_id)
             )
         return form
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.sku = generate_product_sku(obj)
+        super().save_model(request, obj, form, change)
 
     def image_preview(self, obj):
         if obj.image and obj.image.storage.exists(obj.image.name):
