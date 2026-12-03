@@ -2481,6 +2481,7 @@ class AdminTests(TestCase):
         list_response = self.client.get(reverse("admin:store_product_changelist"))
         self.assertEqual(list_response.status_code, 200)
         self.assertContains(list_response, "js/product_image_draft.js")
+        self.assertContains(list_response, "js/product_import_draft.js")
         self.assertContains(list_response, reverse("admin:store_product_import"))
 
         self.product.sku = "EXISTING-ADMIN-SKU"
@@ -2826,6 +2827,7 @@ class AdminTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "js/product_import_draft.js")
         self.assertContains(response, "Incoming category:")
         self.assertContains(response, "<code>Apparel</code>")
         self.assertContains(response, "is a parent category, not a leaf")

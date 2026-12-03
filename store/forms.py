@@ -31,7 +31,9 @@ class ProductImportForm(forms.Form):
     )
     product_files = MultipleFileField(
         label="Product folder",
-        help_text="Select the folder containing one CSV and all product images.",
+        help_text=(
+            "Select the folder containing one CSV and all product images. "
+        ),
         widget=MultipleFileInput(attrs={
             "webkitdirectory": True,
             "directory": True,

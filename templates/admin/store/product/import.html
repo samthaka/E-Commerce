@@ -1,5 +1,10 @@
 {% extends "admin/base_site.html" %}
-{% load i18n %}
+{% load i18n static %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <script src="{% static 'js/product_import_draft.js' %}" defer></script>
+{% endblock %}
 
 {% block content %}
   <div id="content-main">
@@ -40,8 +45,7 @@
         <div class="messagelist">
           <div class="warning">
             These CSV category values need attention. Correct each value below, or
-            create a category in the admin. Keep or select the product folder again
-            before submitting.
+            create a category in the admin.
           </div>
         </div>
         <datalist id="leaf-category-options">
