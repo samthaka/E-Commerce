@@ -3,11 +3,13 @@ from decimal import Decimal, InvalidOperation
 import io
 from pathlib import PurePath
 
+from django.core.exceptions import ValidationError
 from django.db import DatabaseError, transaction
 from PIL import Image, UnidentifiedImageError
 
 from .cache import invalidate_catalog_cache
 from .models import Category, Product
+from .product_sku import generate_product_sku
 
 
 REQUIRED_COLUMNS = {"name", "price", "category"}
@@ -274,15 +276,27 @@ def import_products_from_uploads(uploads, vendor, category_overrides=None):
                     f"CSV row {row_number}: {field} must be {max_length} characters or fewer."
                 )
         _validate_image(image_file, row_number)
-        prepared.append((values, image_file))
+        prepared.append((row_number, values, image_file))
 
     if category_issues:
         raise CategoryResolutionRequired(category_issues)
 
+    for row_number, values, _image_file in prepared:
+        if values["sku"]:
+            continue
+        product = Product(vendor=vendor, **values)
+        try:
+            values["sku"] = generate_product_sku(product, reserved_skus=seen_skus)
+        except ValidationError as exc:
+            raise ProductImportError(
+                f"CSV row {row_number}: {'; '.join(exc.messages)}"
+            ) from exc
+        seen_skus.add(values["sku"])
+
     saved_images = []
     try:
         with transaction.atomic():
-            for values, image_file in prepared:
+            for _row_number, values, image_file in prepared:
                 product = Product(vendor=vendor, **values)
                 product.image.save(PurePath(image_file.name).name, image_file, save=False)
                 saved_images.append(product.image.name)
