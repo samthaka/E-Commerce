@@ -6,7 +6,7 @@ from django.utils.text import slugify
 from .models import *
 from .shippo import ShippoClient, ShippoError, transaction_fields
 
-from django.utils.html import mark_safe
+from django.utils.html import format_html
 
 admin.site.site_header = 'E-commerce'
 admin.site.site_title = 'E-commerce'
@@ -68,6 +68,9 @@ class ProductAdmin(admin.ModelAdmin):
     search_fields = ('name', 'sku', 'vendor__shop_name')
     list_filter = ('vendor', 'price', 'digital')
 
+    class Media:
+        js = ("js/product_image_draft.js",)
+
     def get_exclude(self, request, obj=None):
         exclude = super().get_exclude(request, obj) or ()
         if obj is None:
@@ -99,8 +102,11 @@ class ProductAdmin(admin.ModelAdmin):
         return form
 
     def image_preview(self, obj):
-        if obj.image:
-            return mark_safe('<img src="{}" style="width: 100px;"/>'.format(obj.image.url))
+        if obj.image and obj.image.storage.exists(obj.image.name):
+            return format_html(
+                '<img src="{}" style="width: 100px;" alt="Product image preview"/>',
+                obj.image.url,
+            )
         return ""
     image_preview.short_description = 'Image Preview'
 
