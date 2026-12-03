@@ -13,6 +13,7 @@ from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, override_settings
@@ -2472,6 +2473,199 @@ class AdminTests(TestCase):
         list_response = self.client.get(reverse("admin:store_product_changelist"))
         self.assertEqual(list_response.status_code, 200)
         self.assertContains(list_response, "js/product_image_draft.js")
+        self.assertContains(list_response, reverse("admin:store_product_import"))
+
+    @override_settings(ENV_CONFIG="prod")
+    def test_admin_import_pairs_products_and_images_alphabetically(self):
+        admin_user = User.objects.create_superuser(
+            username="import-admin",
+            email="import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Import Vendor",
+            shop_name="Import Vendor Shop",
+            email="import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            (
+                "name,price,category,description\n"
+                "Zulu Coat,25.00,test,Coat\n"
+                "Alpha Bag,10.00,test,Bag\n"
+            ).encode(),
+            content_type="text/csv",
+        )
+        image_files = []
+        for name, color in (("z-coat.png", "blue"), ("a-bag.png", "red")):
+            image = io.BytesIO()
+            Image.new("RGB", (2, 2), color=color).save(image, format="PNG")
+            image_files.append(
+                SimpleUploadedFile(name, image.getvalue(), content_type="image/png")
+            )
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, *image_files]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        imported = {
+            product.name: product
+            for product in Product.objects.exclude(pk=self.product.pk)
+        }
+        self.assertEqual(set(imported), {"Alpha Bag", "Zulu Coat"})
+        self.assertEqual(imported["Alpha Bag"].image.name, "a-bag.png")
+        self.assertEqual(imported["Zulu Coat"].image.name, "z-coat.png")
+        self.assertEqual(imported["Alpha Bag"].vendor, vendor)
+
+    def test_admin_import_rejects_mismatched_images_without_creating_products(self):
+        admin_user = User.objects.create_superuser(
+            username="bad-import-admin",
+            email="bad-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Mismatch Vendor",
+            shop_name="Mismatch Vendor Shop",
+            email="mismatch-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            b"name,price,category\nImported Product,10.00,test\n",
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("product.png", image.getvalue(), content_type="image/png")
+        second_image = SimpleUploadedFile("another.png", image.getvalue(), content_type="image/png")
+
+        response = self.client.post(
+            reverse("admin:store_product_import"),
+            {
+                "vendor": str(vendor.pk),
+                "product_files": [csv_file, image_file, second_image],
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "CSV has 1 product rows but the folder has 2 images.")
+        self.assertFalse(Product.objects.filter(name="Imported Product").exists())
+
+    def test_admin_import_accepts_unique_leaf_category_names(self):
+        admin_user = User.objects.create_superuser(
+            username="leaf-name-import-admin",
+            email="leaf-name-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Leaf Name Vendor",
+            shop_name="Leaf Name Vendor Shop",
+            email="leaf-name-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        tops = Category.objects.get(slug="apparel-tops")
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            b"name,price,category\nImported Top,10.00,Tops\n",
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("imported-top.png", image.getvalue(), content_type="image/png")
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Product.objects.get(name="Imported Top").category, tops)
+
+    @override_settings(ENV_CONFIG="prod")
+    def test_admin_can_correct_parent_category_or_create_one(self):
+        admin_user = User.objects.create_superuser(
+            username="category-import-admin",
+            email="category-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Category Import Vendor",
+            shop_name="Category Import Vendor Shop",
+            email="category-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        apparel = Category.objects.get(slug="apparel")
+        tops = Category.objects.get(slug="apparel-tops")
+        self.client.force_login(admin_user)
+
+        def create_uploads():
+            csv_file = SimpleUploadedFile(
+                "products.csv",
+                b"name,price,category\nImported Top,10.00,Apparel\n",
+                content_type="text/csv",
+            )
+            image = io.BytesIO()
+            Image.new("RGB", (2, 2)).save(image, format="PNG")
+            image_file = SimpleUploadedFile(
+                "imported-top.png",
+                image.getvalue(),
+                content_type="image/png",
+            )
+            return csv_file, image_file
+
+        csv_file, image_file = create_uploads()
+        response = self.client.post(
+            reverse("admin:store_product_import"),
+            {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Incoming category:")
+        self.assertContains(response, "<code>Apparel</code>")
+        self.assertContains(response, "is a parent category, not a leaf")
+        self.assertContains(response, "Option 1: Correct this row")
+        self.assertContains(response, "Option 2:")
+        self.assertContains(
+            response,
+            f"{reverse('admin:store_category_add')}?parent={apparel.pk}",
+        )
+
+        csv_file, image_file = create_uploads()
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            corrected_response = self.client.post(
+                reverse("admin:store_product_import"),
+                {
+                    "vendor": str(vendor.pk),
+                    "product_files": [csv_file, image_file],
+                    "category_override_2": tops.full_path,
+                },
+            )
+
+        self.assertEqual(corrected_response.status_code, 302)
+        product = Product.objects.get(name="Imported Top")
+        self.assertEqual(product.category, tops)
+
+    def test_staff_without_product_add_permission_cannot_import(self):
+        staff_user = User.objects.create_user(
+            username="view-only-staff",
+            email="view-only@example.com",
+            password="Admin-test-password-2026",
+            is_staff=True,
+        )
+        self.client.force_login(staff_user)
+
+        response = self.client.get(reverse("admin:store_product_import"))
+
+        self.assertEqual(response.status_code, 403)
 
     def test_starter_category_taxonomy_is_seeded(self):
         apparel = Category.objects.get(slug="apparel")

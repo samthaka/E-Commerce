@@ -1,10 +1,22 @@
+from urllib.parse import urlencode
+
 from django.contrib import admin
 from django.contrib import messages
 from django import forms
+from django.core.exceptions import PermissionDenied
 from django.db.models import Q
+from django.http import HttpResponseRedirect
+from django.template.response import TemplateResponse
+from django.urls import path, reverse
 from django.utils.text import slugify
 from .models import *
 from .shippo import ShippoClient, ShippoError, transaction_fields
+from .forms import ProductImportForm
+from .product_import import (
+    CategoryResolutionRequired,
+    ProductImportError,
+    import_products_from_uploads,
+)
 
 from django.utils.html import format_html
 
@@ -52,6 +64,7 @@ class CategoryAdmin(admin.ModelAdmin):
 
 
 class ProductAdmin(admin.ModelAdmin):
+    change_list_template = "admin/store/product/change_list.html"
     list_display = (
         'name',
         'sku',
@@ -70,6 +83,71 @@ class ProductAdmin(admin.ModelAdmin):
 
     class Media:
         js = ("js/product_image_draft.js",)
+
+    def get_urls(self):
+        custom_urls = [
+            path(
+                "import/",
+                self.admin_site.admin_view(self.import_products_view),
+                name="store_product_import",
+            ),
+        ]
+        return custom_urls + super().get_urls()
+
+    def import_products_view(self, request):
+        if not self.has_add_permission(request):
+            raise PermissionDenied
+
+        form = ProductImportForm(request.POST or None, request.FILES or None)
+        category_issues = []
+        if request.method == "POST" and form.is_valid():
+            try:
+                imported_count = import_products_from_uploads(
+                    form.cleaned_data["product_files"],
+                    form.cleaned_data["vendor"],
+                    category_overrides={
+                        key.removeprefix("category_override_"): value
+                        for key, value in request.POST.items()
+                        if key.startswith("category_override_")
+                    },
+                )
+            except CategoryResolutionRequired as exc:
+                category_issues = exc.issues
+                category_add_url = reverse("admin:store_category_add")
+                for issue in category_issues:
+                    initial = {}
+                    if issue["parent_id"]:
+                        initial["parent"] = issue["parent_id"]
+                    elif issue["value"]:
+                        initial["name"] = issue["value"]
+                    issue["create_category_url"] = (
+                        f"{category_add_url}?{urlencode(initial)}" if initial else category_add_url
+                    )
+            except ProductImportError as exc:
+                form.add_error(None, str(exc))
+            else:
+                self.message_user(
+                    request,
+                    f"Successfully imported {imported_count} product(s).",
+                    level=messages.SUCCESS,
+                )
+                return HttpResponseRedirect(reverse("admin:store_product_changelist"))
+
+        request.current_app = self.admin_site.name
+        context = {
+            **self.admin_site.each_context(request),
+            "opts": self.model._meta,
+            "title": "Import products",
+            "form": form,
+            "category_issues": category_issues,
+            "category_options": Category.objects.filter(
+                children__isnull=True
+            ).order_by("slug"),
+            "can_add_category": self.admin_site._registry[Category].has_add_permission(
+                request
+            ),
+        }
+        return TemplateResponse(request, "admin/store/product/import.html", context)
 
     def get_exclude(self, request, obj=None):
         exclude = super().get_exclude(request, obj) or ()
