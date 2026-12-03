@@ -166,6 +166,11 @@ div.breadcrumbs {
   font-weight: 700;
 }
 
+label.required::after {
+  content: " *";
+  color: var(--admin-accent-fg);
+}
+
 .module,
 .inline-group,
 #changelist {

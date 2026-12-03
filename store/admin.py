@@ -63,7 +63,52 @@ class CategoryAdmin(admin.ModelAdmin):
     search_fields = ("name", "slug")
 
 
+class ProductAdminForm(forms.ModelForm):
+    SHIPPING_FIELDS = (
+        "shipping_weight",
+        "shipping_length",
+        "shipping_width",
+        "shipping_height",
+    )
+
+    class Meta:
+        model = Product
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.is_bound:
+            field_name = self.add_prefix("digital")
+            digital_value = self.fields["digital"].widget.value_from_datadict(
+                self.data,
+                self.files,
+                field_name,
+            )
+            is_digital = digital_value is True
+        else:
+            is_digital = bool(
+                self.initial.get("digital", getattr(self.instance, "digital", False))
+            )
+        for field_name in self.SHIPPING_FIELDS:
+            self.fields[field_name].required = not is_digital
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if cleaned_data.get("digital"):
+            return cleaned_data
+
+        for field_name in self.SHIPPING_FIELDS:
+            value = cleaned_data.get(field_name)
+            if value is not None and value <= 0:
+                self.add_error(
+                    field_name,
+                    "Enter a value greater than zero to support shipping labels.",
+                )
+        return cleaned_data
+
+
 class ProductAdmin(admin.ModelAdmin):
+    form = ProductAdminForm
     change_list_template = "admin/store/product/change_list.html"
     list_display = (
         'name',
@@ -82,7 +127,10 @@ class ProductAdmin(admin.ModelAdmin):
     list_filter = ('vendor', 'price', 'digital')
 
     class Media:
-        js = ("js/product_image_draft.js",)
+        js = (
+            "js/product_image_draft.js",
+            "js/product_shipping_requirements.js",
+        )
 
     def get_urls(self):
         custom_urls = [

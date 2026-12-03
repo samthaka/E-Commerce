@@ -17,11 +17,15 @@
       In the starter taxonomy, <code>Apparel</code> and <code>Accessories</code> are
       parents; <code>Tops</code>, <code>Bottoms</code>, <code>Bags</code>, and the
       other starter children are currently valid leaf categories.
-      Optional columns: <code>sku</code>, <code>description</code>,
-      <code>stock_quantity</code>, <code>digital</code>, <code>shipping_weight</code>,
-      <code>shipping_length</code>, <code>shipping_width</code>,
-      <code>shipping_height</code>, <code>gender</code>, <code>base_colour</code>,
-      <code>season</code>, <code>year</code>, and <code>usage</code>.
+      Physical products (including blank or false <code>digital</code>) require these
+      CSV columns and positive values to support shipping labels:
+      <code>shipping_weight*</code>, <code>shipping_length*</code>,
+      <code>shipping_width*</code>, and <code>shipping_height*</code>. Digital products
+      may omit these columns or leave them blank.
+      Other optional columns: <code>sku</code>, <code>description</code>,
+      <code>stock_quantity</code>, <code>digital</code>, <code>gender</code>,
+      <code>base_colour</code>, <code>season</code>, <code>year</code>, and
+      <code>usage</code>.
     </p>
     <form method="post" enctype="multipart/form-data">
       {% csrf_token %}

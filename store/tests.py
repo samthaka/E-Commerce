@@ -25,7 +25,7 @@ from allauth.account.models import EmailAddress
 from PIL import Image
 
 from ecommerce.middleware import ExceptionLoggingMiddleware
-from .admin import CategoryAdmin, OrderAdmin, ProductAdmin
+from .admin import CategoryAdmin, OrderAdmin, ProductAdmin, ProductAdminForm
 from .cache import get_catalog_products
 from .forms import SearchForm
 from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
@@ -2470,10 +2470,53 @@ class AdminTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "js/product_image_draft.js")
+        self.assertContains(response, "js/product_shipping_requirements.js")
+        product_form = response.context["adminform"].form
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertTrue(product_form.fields[field].required)
         list_response = self.client.get(reverse("admin:store_product_changelist"))
         self.assertEqual(list_response.status_code, 200)
         self.assertContains(list_response, "js/product_image_draft.js")
         self.assertContains(list_response, reverse("admin:store_product_import"))
+
+    def test_shipping_dimensions_are_required_for_physical_products_only(self):
+        common_data = {
+            "name": "Shipping Test Product",
+            "vendor": str(self.product.vendor_id),
+            "price": "15.00",
+            "stock_quantity": "10",
+            "description": "Product description",
+            "category": str(self.product.category_id),
+        }
+        physical_form = ProductAdminForm(data={**common_data, "digital": "3"})
+
+        self.assertFalse(physical_form.is_valid())
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertTrue(physical_form.fields[field].required)
+                self.assertIn(field, physical_form.errors)
+
+        zero_dimension_form = ProductAdminForm(
+            data={
+                **common_data,
+                "digital": "3",
+                "shipping_weight": "0",
+                "shipping_length": "10",
+                "shipping_width": "8",
+                "shipping_height": "2",
+            }
+        )
+        self.assertFalse(zero_dimension_form.is_valid())
+        self.assertIn("greater than zero", zero_dimension_form.errors["shipping_weight"][0])
+
+        digital_form = ProductAdminForm(data={**common_data, "digital": "2"})
+
+        self.assertTrue(digital_form.is_valid(), digital_form.errors)
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertFalse(digital_form.fields[field].required)
+                self.assertNotIn(field, digital_form.errors)
 
     @override_settings(ENV_CONFIG="prod")
     def test_admin_import_pairs_products_and_images_alphabetically(self):
@@ -2493,9 +2536,10 @@ class AdminTests(TestCase):
         csv_file = SimpleUploadedFile(
             "products.csv",
             (
-                "name,price,category,description\n"
-                "Zulu Coat,25.00,test,Coat\n"
-                "Alpha Bag,10.00,test,Bag\n"
+                "name,price,category,description,shipping_weight,"
+                "shipping_length,shipping_width,shipping_height\n"
+                "Zulu Coat,25.00,test,Coat,1.00,10,8,2\n"
+                "Alpha Bag,10.00,test,Bag,1.50,12,10,3\n"
             ).encode(),
             content_type="text/csv",
         )
@@ -2558,6 +2602,87 @@ class AdminTests(TestCase):
         self.assertContains(response, "CSV has 1 product rows but the folder has 2 images.")
         self.assertFalse(Product.objects.filter(name="Imported Product").exists())
 
+    def test_admin_import_requires_positive_shipping_fields_for_physical_products(self):
+        admin_user = User.objects.create_superuser(
+            username="physical-import-admin",
+            email="physical-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Physical Import Vendor",
+            shop_name="Physical Import Vendor Shop",
+            email="physical-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+
+        cases = (
+            ("Missing Shipping Data", ",10,8,2", "shipping_weight is required for physical products"),
+            ("Zero Shipping Weight", "0,10,8,2", "shipping_weight must be greater than zero"),
+        )
+        for product_name, dimensions, expected_error in cases:
+            with self.subTest(product_name=product_name):
+                csv_file = SimpleUploadedFile(
+                    "products.csv",
+                    (
+                        "name,price,category,shipping_weight,shipping_length,"
+                        "shipping_width,shipping_height\n"
+                        f"{product_name},10.00,test,{dimensions}\n"
+                    ).encode(),
+                    content_type="text/csv",
+                )
+                image = io.BytesIO()
+                Image.new("RGB", (2, 2)).save(image, format="PNG")
+                image_file = SimpleUploadedFile(
+                    "product.png",
+                    image.getvalue(),
+                    content_type="image/png",
+                )
+
+                response = self.client.post(
+                    reverse("admin:store_product_import"),
+                    {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, expected_error)
+                self.assertFalse(Product.objects.filter(name=product_name).exists())
+
+    def test_admin_import_does_not_require_shipping_fields_for_digital_products(self):
+        admin_user = User.objects.create_superuser(
+            username="digital-import-admin",
+            email="digital-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Digital Import Vendor",
+            shop_name="Digital Import Vendor Shop",
+            email="digital-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            b"name,price,category,digital\nDigital Item,10.00,test,true\n",
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("digital-item.png", image.getvalue(), content_type="image/png")
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        product = Product.objects.get(name="Digital Item")
+        self.assertTrue(product.digital)
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertIsNone(getattr(product, field))
+
     def test_admin_import_accepts_unique_leaf_category_names(self):
         admin_user = User.objects.create_superuser(
             username="leaf-name-import-admin",
@@ -2574,7 +2699,11 @@ class AdminTests(TestCase):
         self.client.force_login(admin_user)
         csv_file = SimpleUploadedFile(
             "products.csv",
-            b"name,price,category\nImported Top,10.00,Tops\n",
+            (
+                "name,price,category,shipping_weight,shipping_length,"
+                "shipping_width,shipping_height\n"
+                "Imported Top,10.00,Tops,1.00,10,8,2\n"
+            ).encode(),
             content_type="text/csv",
         )
         image = io.BytesIO()
@@ -2610,7 +2739,11 @@ class AdminTests(TestCase):
         def create_uploads():
             csv_file = SimpleUploadedFile(
                 "products.csv",
-                b"name,price,category\nImported Top,10.00,Apparel\n",
+                (
+                    "name,price,category,shipping_weight,shipping_length,"
+                    "shipping_width,shipping_height\n"
+                    "Imported Top,10.00,Apparel,1.00,10,8,2\n"
+                ).encode(),
                 content_type="text/csv",
             )
             image = io.BytesIO()
