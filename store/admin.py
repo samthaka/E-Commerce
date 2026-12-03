@@ -149,6 +149,7 @@ class ProductAdmin(admin.ModelAdmin):
     class Media:
         js = (
             "js/product_image_draft.js",
+            "js/product_import_draft.js",
             "js/product_shipping_requirements.js",
         )
 
