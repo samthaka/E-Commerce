@@ -2438,12 +2438,40 @@ class AdminTests(TestCase):
             "",
         )
         product_with_image = SimpleNamespace(
-            image=SimpleNamespace(url="/images/product.jpg"),
+            image=SimpleNamespace(
+                name="product.jpg",
+                storage=SimpleNamespace(exists=lambda name: True),
+                url="/images/product.jpg",
+            ),
         )
         self.assertEqual(
             product_admin.image_preview(product_with_image),
-            '<img src="/images/product.jpg" style="width: 100px;"/>',
+            '<img src="/images/product.jpg" style="width: 100px;" alt="Product image preview"/>',
         )
+        missing_image = SimpleNamespace(
+            image=SimpleNamespace(
+                name="missing.jpg",
+                storage=SimpleNamespace(exists=lambda name: False),
+                url="/images/missing.jpg",
+            ),
+        )
+        self.assertEqual(product_admin.image_preview(missing_image), "")
+
+    def test_admin_product_form_loads_image_draft_script(self):
+        admin_user = User.objects.create_superuser(
+            username="image-admin",
+            email="image-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        self.client.force_login(admin_user)
+
+        response = self.client.get(reverse("admin:store_product_add"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "js/product_image_draft.js")
+        list_response = self.client.get(reverse("admin:store_product_changelist"))
+        self.assertEqual(list_response.status_code, 200)
+        self.assertContains(list_response, "js/product_image_draft.js")
 
     def test_starter_category_taxonomy_is_seeded(self):
         apparel = Category.objects.get(slug="apparel")

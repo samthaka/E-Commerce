@@ -80,6 +80,7 @@ class InventoryViewsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Own product")
         self.assertNotContains(response, "Other product")
+        self.assertContains(response, "js/product_image_draft.js")
         self.assertEqual(edit_response.status_code, 404)
         self.assertTrue(Product.objects.filter(pk=own_product.pk).exists())
 
@@ -162,6 +163,8 @@ class InventoryViewsTests(TestCase):
         )
         self.assertContains(response, 'name="name"')
         self.assertContains(response, 'name="sku"')
+        self.assertContains(response, "js/product_image_draft.js")
+        self.assertContains(response, "data-product-image-preview")
         self.assertContains(response, "Required")
 
     def test_vendor_storefront_is_limited_and_cart_is_disabled(self):

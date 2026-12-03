@@ -43,6 +43,9 @@ class VendorProductForm(forms.ModelForm):
             "description": forms.Textarea(attrs={"rows": 4}),
         }
 
+    class Media:
+        js = ("js/product_image_draft.js",)
+
 
 class VendorPasswordSetupForm(forms.Form):
     password = forms.CharField(

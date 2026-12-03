@@ -22,6 +22,8 @@ admin. Migrations create starter categories under **Apparel** and **Accessories*
 staff can add more categories there, and vendors can select leaf categories when
 adding or editing products. Existing products without a category remain valid, but
 new product forms require one. A category in use by products cannot be deleted.
+Product image selections are previewed locally and retained in the browser if form
+validation fails, then uploaded with the next submission.
 
 Imported products receive a stable `MNY-{id}` SKU and an initial stock quantity of
 zero, in addition to the storefront's existing product, category, image, and shipping

@@ -8,7 +8,12 @@
     </div>
 </section>
 
-<form method="post" enctype="multipart/form-data" class="inventory-product-form">
+<form
+    method="post"
+    enctype="multipart/form-data"
+    class="inventory-product-form"
+    data-image-draft-key="vendor-{{ vendor.pk }}-product-{% if form.instance.pk %}{{ form.instance.pk }}{% else %}new{% endif %}"
+>
     {% csrf_token %}
     {{ form.non_field_errors }}
     {% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}
@@ -17,11 +22,16 @@
             {{ field.label_tag }}
             {% if field.field.required %}<span class="required-field-indicator">Required</span>{% endif %}
             {{ field }}
+            {% if field.name == "image" %}
+                <span data-product-image-preview></span>
+                <small data-image-draft-status role="status" aria-live="polite" hidden></small>
+            {% endif %}
             {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
             {{ field.errors }}
         </p>
     {% endfor %}
     <button class="btn btn-dark" type="submit">Save product</button>
     <a class="btn btn-outline-secondary" href="{% url 'inventory:dashboard' %}">Cancel</a>
+    {{ form.media }}
 </form>
 {% endblock content %}
