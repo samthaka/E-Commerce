@@ -1,6 +1,6 @@
 # E-Commerce
 
-A Django storefront with product search, cart and checkout, order history, reviews, and Stripe and Shippo integrations.
+A multi-vendor fashion marketplace built with Django. Customers can discover products, shop and manage orders, while vendors get a separate space to run their own inventory.
 
 ## Vendor inventory
 
@@ -38,41 +38,16 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-On Linux, run `sudo apt install pkg-config libmysqlclient-dev build-essential` to install MySQL build tools and install MySQL or MariaDB client development headers before installing requirements; `mysqlclient` needs them to build.
-
-Set `SECRET_KEY`, `ENV_CONFIG`, and the MySQL credentials in `.env`, then initialize the database and start the app. `ENV_CONFIG` accepts `dev`, `test`, or `prod`: development and production use MySQL by default, while tests use SQLite. In development, set `USE_SQLITE_IN_DEV=true` to use SQLite instead; this setting does not affect test or production database selection. Debug mode is enabled in development and tests, and disabled in production. The product importer is disabled in production.
-
-The storefront uses Redis to cache product and category catalog queries for 60
-seconds. Product, category, and review changes invalidate that catalog cache.
-Set `REDIS_URL` to your Redis connection URL (the default is
-`redis://127.0.0.1:6379/1`). Redis failures are logged and bypassed so the
-storefront continues querying the database. Tests use Django's in-memory cache
-and do not require a Redis server.
+Set `SECRET_KEY`, `ALLOWED_HOSTS`, and the database settings in `.env`. For MySQL, install the MySQL client development headers and build tools required by `mysqlclient`. Optional credentials enable Google sign-in, email invitations, Stripe payments, and Shippo shipping. Shippo test mode is enabled by default in the example configuration.
 
 ```bash
 python manage.py migrate
+python manage.py createsuperuser
 python manage.py runserver
 ```
 
 Open <http://127.0.0.1:8000/>. Create an admin account with
 `python manage.py createsuperuser` before importing products or creating vendors.
-
-## Shipping cartons
-
-After running migrations, configure available cartons in Django Admin under
-**Shipping boxes**. Enter each carton’s inside dimensions for packing, outside
-dimensions for carrier rates, dimension unit (`in` or `cm`), empty-box tare
-weight in pounds, maximum gross weight in pounds, and whether the box is active.
-The displayed inside volume is calculated from its dimensions.
-
-For carts with active boxes configured, checkout first tries the smallest
-carton that can hold all packed products. If none can hold the whole order, it
-uses multiple active cartons. Product shipping weights are summed and each
-carton’s tare weight is added; product dimensions must fit inside the carton,
-including rotations. If no active carton can fit an item within its weight
-limit, checkout asks for a suitable box to be configured. If no active boxes
-are configured, checkout retains the existing one-parcel-per-physical-unit
-behavior.
 
 ## Import products
 
@@ -90,36 +65,12 @@ python manage.py import_products products/products.csv --dry-run
 python manage.py import_products products/products.csv
 ```
 
-If you have not created an administrator yet, run
-`python manage.py createsuperuser` first and then return to the import command.
-
-If the CSV is missing, the command interactively offers to download and extract the products archive (about 2.6 GB). Ensure you have enough disk space. You can also use:
-
-```bash
-python manage.py import_products products/products.csv --limit 500
-python manage.py import_products products/products.csv --wipe
-python manage.py import_products --remove_products --dry-run
-python manage.py import_products --remove_products
-```
-
-`--wipe` deletes previously imported products before importing; `--remove_products` deletes imported products without reimporting. Neither option removes image files.
+If the CSV is absent, the command can offer to download the source archive (about 2.6 GB). Imported products are assigned to demo vendors. Review the generated data before treating it as production catalog content.
 
 ## Tests
-
-Tests are blocked unless `ENV_CONFIG=test`.
 
 ```bash
 ENV_CONFIG=test pytest
 ```
 
-## Production logs
-
-The `ecommerce` systemd service sends application and Gunicorn output to the
-journal. Unhandled application exceptions are logged with their traceback.
-The service runs as `wizard`; deployment grants that user read/write access to
-the media directory while allowing Nginx (`www-data`) to read product media.
-
-```bash
-sudo journalctl -u ecommerce.service -f
-sudo journalctl -u ecommerce.service --since "1 hour ago"
-```
+Tests use SQLite and an in-memory cache; external payment, shipping, and email services are not required.
