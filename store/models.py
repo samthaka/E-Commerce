@@ -1,5 +1,7 @@
 from django.db import models
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
 from decimal import Decimal
 
 # Create your models here.
@@ -247,6 +249,100 @@ class ProductReview(models.Model):
 
     def __str__(self):
         return f"{self.customer} rated {self.product} {self.rating}/5"
+
+
+class ShippingBox(models.Model):
+    DISTANCE_UNIT_CHOICES = (
+        ("in", "Inches"),
+        ("cm", "Centimeters"),
+    )
+
+    name = models.CharField(max_length=100, unique=True)
+    distance_unit = models.CharField(
+        max_length=2,
+        choices=DISTANCE_UNIT_CHOICES,
+        default="in",
+    )
+    inner_length = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Usable inside length.",
+    )
+    inner_width = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Usable inside width.",
+    )
+    inner_height = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Usable inside height.",
+    )
+    outer_length = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Outside length sent to the carrier.",
+    )
+    outer_width = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Outside width sent to the carrier.",
+    )
+    outer_height = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Outside height sent to the carrier.",
+    )
+    tare_weight = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Empty box weight in pounds.",
+    )
+    max_weight = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Maximum gross parcel weight in pounds, including the box.",
+    )
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        for axis in ("length", "width", "height"):
+            inside = getattr(self, f"inner_{axis}")
+            outside = getattr(self, f"outer_{axis}")
+            if inside is not None and outside is not None and outside < inside:
+                errors[f"outer_{axis}"] = "Outside dimensions must not be smaller than inside dimensions."
+        if (
+            self.max_weight is not None
+            and self.tare_weight is not None
+            and self.max_weight <= self.tare_weight
+        ):
+            errors["max_weight"] = "Maximum gross weight must exceed the empty box weight."
+        if errors:
+            raise ValidationError(errors)
+
+    @property
+    def max_volume(self):
+        dimensions = (self.inner_length, self.inner_width, self.inner_height)
+        if any(value is None for value in dimensions):
+            return None
+        return self.inner_length * self.inner_width * self.inner_height
+
+    def __str__(self):
+        return self.name
 
 
 class ShippingModel(models.Model):

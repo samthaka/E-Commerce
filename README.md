@@ -57,6 +57,23 @@ python manage.py runserver
 Open <http://127.0.0.1:8000/>. Create an admin account with
 `python manage.py createsuperuser` before importing products or creating vendors.
 
+## Shipping cartons
+
+After running migrations, configure available cartons in Django Admin under
+**Shipping boxes**. Enter each carton’s inside dimensions for packing, outside
+dimensions for carrier rates, dimension unit (`in` or `cm`), empty-box tare
+weight in pounds, maximum gross weight in pounds, and whether the box is active.
+The displayed inside volume is calculated from its dimensions.
+
+For carts with active boxes configured, checkout first tries the smallest
+carton that can hold all packed products. If none can hold the whole order, it
+uses multiple active cartons. Product shipping weights are summed and each
+carton’s tare weight is added; product dimensions must fit inside the carton,
+including rotations. If no active carton can fit an item within its weight
+limit, checkout asks for a suitable box to be configured. If no active boxes
+are configured, checkout retains the existing one-parcel-per-physical-unit
+behavior.
+
 ## Import products
 
 Product data and images are stored under `products/` (`MEDIA_ROOT`). The importer
