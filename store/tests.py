@@ -1127,15 +1127,88 @@ class StoreViewTests(TestCase):
         )
         self.assertFalse(OrderItem.objects.filter(product=self.bag).exists())
 
-    def test_anonymous_user_cannot_update_cart(self):
+    def test_anonymous_user_can_update_cart_and_reach_checkout(self):
         response = self.client.post(
             reverse("updateitem"),
             data=json.dumps({"productId": self.bag.pk, "action": "add"}),
             content_type="application/json",
         )
 
-        self.assertEqual(response.status_code, 401)
-        self.assertFalse(OrderItem.objects.exists())
+        self.assertEqual(response.status_code, 200)
+        guest_customer = Customer.objects.get(user__isnull=True)
+        guest_order = Order.objects.get(customer=guest_customer, complete=False)
+        self.assertEqual(
+            self.client.session["dhfvbjoeirufw0fi4urjfcrivhfibj"],
+            guest_customer.pk,
+        )
+        self.assertEqual(
+            OrderItem.objects.get(order=guest_order, product=self.bag).quantity,
+            1,
+        )
+
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        cart_response = self.client.get(reverse("cart"))
+        checkout_response = self.client.get(reverse("checkout"))
+
+        self.assertEqual(cart_response.context["cartItems"], 2)
+        self.assertContains(cart_response, "Canvas Bag")
+        self.assertEqual(checkout_response.status_code, 200)
+        self.assertEqual(checkout_response.context["cartItems"], 2)
+        self.assertContains(checkout_response, "Your cart is saved.")
+        self.assertContains(checkout_response, reverse("account_signup"))
+        self.assertContains(checkout_response, reverse("account_login"))
+
+    def test_guest_cart_moves_to_authenticated_customer_after_login(self):
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        guest_customer = Customer.objects.get(user__isnull=True)
+        guest_order = Order.objects.get(customer=guest_customer, complete=False)
+
+        self.client.force_login(self.user)
+        cart_response = self.client.get(reverse("cart"))
+
+        customer = Customer.objects.get(user=self.user)
+        guest_order.refresh_from_db()
+        self.assertEqual(customer.pk, guest_customer.pk)
+        self.assertEqual(guest_order.customer, customer)
+        self.assertEqual(
+            OrderItem.objects.get(order__customer=customer, product=self.bag).quantity,
+            1,
+        )
+        self.assertNotIn("dhfvbjoeirufw0fi4urjfcrivhfibj", self.client.session)
+        self.assertEqual(cart_response.context["cartItems"], 1)
+
+    def test_guest_cart_merges_with_existing_account_cart(self):
+        customer = Customer.objects.create(user=self.user)
+        order = Order.objects.create(customer=customer)
+        OrderItem.objects.create(order=order, product=self.bag, quantity=1)
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.watch.pk, "action": "add"}),
+            content_type="application/json",
+        )
+
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("cart"))
+
+        self.assertEqual(response.context["cartItems"], 3)
+        self.assertEqual(OrderItem.objects.get(order=order, product=self.bag).quantity, 2)
+        self.assertEqual(OrderItem.objects.get(order=order, product=self.watch).quantity, 1)
+        self.assertFalse(
+            Order.objects.filter(customer__user__isnull=True, complete=False).exists()
+        )
 
     def test_update_item_rejects_unknown_action(self):
         self.client.force_login(self.user)
@@ -1377,6 +1450,53 @@ class StoreViewTests(TestCase):
         self.assertFalse(order.complete)
         self.assertFalse(order.transaction_id)
         self.assertTrue(ShippingModel.objects.filter(order=order).exists())
+
+    @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
+    @patch("store.views.ShippoClient.create_shipment")
+    def test_guest_can_get_shipping_quotes_before_creating_an_account(self, create_shipment):
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        guest_customer = Customer.objects.get(user__isnull=True)
+        order = Order.objects.get(customer=guest_customer, complete=False)
+        create_shipment.return_value = {
+            "object_id": "guest_shipment",
+            "rates": [{
+                "object_id": "guest_rate",
+                "amount": "4.25",
+                "currency": "USD",
+                "provider": "USPS",
+                "servicelevel": {"name": "Ground Advantage"},
+            }],
+        }
+        address = {
+            "name": "Guest Shopper",
+            "email": "guest@example.com",
+            "address": "1 Main Street",
+            "city": "Springfield",
+            "state": "IL",
+            "zipcode": "62701",
+            "country": "US",
+        }
+
+        response = self.client.post(
+            reverse("shipping_rates"),
+            data=json.dumps(address),
+            content_type="application/json",
+        )
+        checkout_response = self.client.get(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["rates"][0]["amount"], "4.25")
+        self.assertEqual(checkout_response.status_code, 200)
+        self.assertContains(checkout_response, "Create an account")
+        self.assertContains(checkout_response, "guest@example.com")
+        shipping = ShippingModel.objects.get(order=order)
+        self.assertEqual(shipping.customer, guest_customer)
+        self.assertEqual(shipping.recipient_email, "guest@example.com")
+        create_shipment.assert_called_once()
 
     @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
     @patch("store.views.ShippoClient.create_shipment")
