@@ -102,6 +102,97 @@ def _vendor_checkout_error(req):
     return None
 
 
+GUEST_CUSTOMER_SESSION_KEY = "dhfvbjoeirufw0fi4urjfcrivhfibj"
+
+
+def _session_guest_customer(req):
+    customer_id = req.session.get(GUEST_CUSTOMER_SESSION_KEY)
+    if customer_id is None:
+        return None
+    try:
+        customer_id = int(customer_id)
+    except (TypeError, ValueError):
+        req.session.pop(GUEST_CUSTOMER_SESSION_KEY, None)
+        return None
+    customer = Customer.objects.filter(pk=customer_id, user__isnull=True).first()
+    if customer is None:
+        req.session.pop(GUEST_CUSTOMER_SESSION_KEY, None)
+    return customer
+
+
+def _merge_guest_order(guest_customer, customer):
+    with transaction.atomic():
+        guest_order = (
+            Order.objects.select_for_update()
+            .filter(customer=guest_customer, complete=False)
+            .first()
+        )
+        if guest_order is None:
+            return
+
+        customer_order = (
+            Order.objects.select_for_update()
+            .filter(customer=customer, complete=False)
+            .first()
+        )
+        if customer_order is None:
+            guest_order.customer = customer
+            guest_order.save(update_fields=["customer"])
+            ShippingModel.objects.filter(order=guest_order).update(customer=customer)
+            return
+
+        guest_items = guest_order.orderitem_set.select_for_update().all()
+        for guest_item in guest_items:
+            if guest_item.product_id is None:
+                guest_item.delete()
+                continue
+            customer_item, _ = OrderItem.objects.get_or_create(
+                order=customer_order,
+                product_id=guest_item.product_id,
+                defaults={"quantity": 0},
+            )
+            customer_item.quantity = (customer_item.quantity or 0) + (
+                guest_item.quantity or 0
+            )
+            customer_item.save(update_fields=["quantity"])
+
+        ShippingModel.objects.filter(
+            order_id__in=(guest_order.pk, customer_order.pk)
+        ).delete()
+        guest_order.orderitem_set.all().delete()
+        guest_order.delete()
+
+
+def _get_cart_customer(req, create=False):
+    if req.user.is_authenticated:
+        guest_customer = _session_guest_customer(req)
+        customer = Customer.objects.filter(user=req.user).first()
+        if customer is None and guest_customer is not None:
+            customer = guest_customer
+            customer.user = req.user
+            update_fields = ["user"]
+            if not customer.email and req.user.email:
+                customer.email = req.user.email
+                update_fields.append("email")
+            customer.save(update_fields=update_fields)
+        elif customer is None and create:
+            customer = Customer.objects.create(user=req.user)
+        elif customer is not None and guest_customer is not None:
+            _merge_guest_order(guest_customer, customer)
+
+        if guest_customer is not None:
+            req.session.pop(GUEST_CUSTOMER_SESSION_KEY, None)
+        return customer
+
+    customer = _session_guest_customer(req)
+    if customer is not None or not create:
+        return customer
+
+    customer = Customer.objects.create()
+    req.session[GUEST_CUSTOMER_SESSION_KEY] = customer.pk
+    return customer
+
+
 def get_product_categories(vendor=None):
     return get_catalog_categories(vendor.pk if vendor else None)
 
@@ -110,10 +201,14 @@ def get_product_categories(vendor=None):
 def store(req):
     vendor = get_vendor(req.user)
     cartItems = 0
-    if not vendor and req.user.is_authenticated:
-        customer, created = Customer.objects.get_or_create(user=req.user)  # Ensure customer exists
-        order, created = Order.objects.get_or_create(customer=customer, complete=False)
-        cartItems = order.get_cart_items
+    if not vendor:
+        customer = _get_cart_customer(req, create=req.user.is_authenticated)
+        if customer:
+            if req.user.is_authenticated:
+                order, _ = Order.objects.get_or_create(customer=customer, complete=False)
+            else:
+                order = Order.objects.filter(customer=customer, complete=False).first()
+            cartItems = order.get_cart_items if order else 0
 
     # Get selected category from the query parameters (if any)
     selected_category = req.GET.get('category', None)
@@ -136,7 +231,7 @@ def store(req):
 
 def categories(req):
     vendor = get_vendor(req.user)
-    customer = Customer.objects.filter(user=req.user).first() if req.user.is_authenticated else None
+    customer = _get_cart_customer(req)
     order = (
         Order.objects.filter(customer=customer, complete=False).first()
         if customer
@@ -154,15 +249,22 @@ def categories(req):
 def cart(req):
     if get_vendor(req.user):
         return redirect("inventory:dashboard")
-    if req.user.is_authenticated:
-        customer, created = Customer.objects.get_or_create(user=req.user)  # Ensure customer exists
-        order, created = Order.objects.get_or_create(customer=customer, complete=False)
+    customer = _get_cart_customer(req, create=req.user.is_authenticated)
+    if customer and req.user.is_authenticated:
+        order, _ = Order.objects.get_or_create(customer=customer, complete=False)
         items = order.orderitem_set.all()
         cartItems = order.get_cart_items
+    elif customer:
+        order = Order.objects.filter(customer=customer, complete=False).first()
+        items = order.orderitem_set.all() if order else []
+        cartItems = order.get_cart_items if order else 0
     else:
-        items = []  # For non-authenticated users
-        order = {'get_cart_total': 0, 'get_cart_items': 0}  # For non-authenticated users
-        cartItems = order['get_cart_items']
+        order = None
+
+    if order is None:
+        items = []
+        order = {'get_cart_total': 0, 'get_cart_items': 0}
+        cartItems = 0
 
     context = {'items': items, 'order': order, 'cartItems': cartItems}
     return render(req, 'store/cart.html', context)
@@ -173,12 +275,17 @@ def checkout(req):
     if get_vendor(req.user):
         return redirect("inventory:dashboard")
     saved_addresses = []
-    if req.user.is_authenticated:
+    customer = _get_cart_customer(req, create=req.user.is_authenticated)
+    if customer and req.user.is_authenticated:
         email = req.user.email
-        customer, created = Customer.objects.get_or_create(user=req.user)  # Ensure customer exists
-        order, created = Order.objects.get_or_create(customer=customer, complete=False)
+        order, _ = Order.objects.get_or_create(customer=customer, complete=False)
         items = order.orderitem_set.all()
         cartItems = order.get_cart_items
+        latest_shipping = (
+            ShippingModel.objects.filter(order=order)
+            .order_by("-date_added")
+            .first()
+        )
         previous_shipping = (
             ShippingModel.objects.filter(customer=customer, order__complete=True)
             .exclude(address="")
@@ -200,11 +307,29 @@ def checkout(req):
             if address_key not in seen_addresses:
                 saved_addresses.append(shipping)
                 seen_addresses.add(address_key)
+        if latest_shipping is None:
+            latest_shipping = saved_addresses.pop(0) if saved_addresses else None
+    elif customer:
+        order = Order.objects.filter(customer=customer, complete=False).first()
+        items = order.orderitem_set.all() if order else []
+        cartItems = order.get_cart_items if order else 0
+        latest_shipping = (
+            ShippingModel.objects.filter(order=order)
+            .order_by("-date_added")
+            .first()
+            if order
+            else None
+        )
+        email = latest_shipping.recipient_email if latest_shipping else None
     else:
         email = None
-        items = []  # For non-authenticated users
-        order = {'get_cart_total': 0, 'get_cart_items': 0}  # For non-authenticated users
-        cartItems = order['get_cart_items']
+        items = []
+        order = None
+        cartItems = 0
+        latest_shipping = None
+
+    if order is None:
+        order = {'get_cart_total': 0, 'get_cart_items': 0}
 
     if cartItems < 1:
         return redirect('cart')
@@ -217,48 +342,42 @@ def checkout(req):
         'email': email,
         'states': US_STATES,
         'requires_shipping': bool(physical_items),
-        'latest_shipping': saved_addresses[0] if saved_addresses else None,
-        'saved_addresses': saved_addresses[1:],
+        'latest_shipping': latest_shipping,
+        'saved_addresses': saved_addresses,
     }
     return render(req, 'store/checkout.html', context)
 
 
 # Update cart items
+@require_POST
 def updateItem(req):
     if get_vendor(req.user):
         return _json_error("Vendor accounts cannot use customer cart or checkout.", 403)
-    data = json.loads(req.body)
-    productId = data['productId']
-    action = data['action']
+    data = _json_data(req)
+    if data is None:
+        return _json_error("Invalid cart update.", 400)
+    product_id = data.get("productId")
+    action = data.get("action")
+    if action not in ("add", "remove"):
+        return JsonResponse("Invalid action.", status=400, safe=False)
+    try:
+        product = Product.objects.get(pk=product_id)
+    except (Product.DoesNotExist, TypeError, ValueError):
+        return _json_error("Product not found.", 404)
 
-    if req.user.is_authenticated:
-        if action not in ('add', 'remove'):
-            return JsonResponse('Invalid action.', status=400, safe=False)
-
-        customer, created = Customer.objects.get_or_create(user=req.user)  # Ensure customer exists
-        product = Product.objects.get(id=productId)
-        order, created = Order.objects.get_or_create(customer=customer, complete=False)
-        orderItem, created = OrderItem.objects.get_or_create(order=order, product=product)
-
-        if action == 'add':
-            print("Added")
-            orderItem.quantity = (orderItem.quantity + 1)
-        elif action == 'remove':
-            print("Removed")
-            orderItem.quantity = (orderItem.quantity - 1)
-
-        orderItem.save()
-
-        if orderItem.quantity <= 0:
-            orderItem.delete()
-
-        return JsonResponse('Item was added.', safe=False)
+    customer = _get_cart_customer(req, create=True)
+    order, _ = Order.objects.get_or_create(customer=customer, complete=False)
+    order_item, _ = OrderItem.objects.get_or_create(order=order, product=product)
+    order_item.quantity = (order_item.quantity or 0) + (1 if action == "add" else -1)
+    if order_item.quantity <= 0:
+        order_item.delete()
     else:
-        return JsonResponse('User is not logged in.', status=401, safe=False)
+        order_item.save(update_fields=["quantity"])
+    return JsonResponse("Item was added.", safe=False)
 
 
 def _checkout_details(req, data):
-    customer, _ = Customer.objects.get_or_create(user=req.user)
+    customer = _get_cart_customer(req, create=True)
     order = Order.objects.filter(customer=customer, complete=False).first()
     if order is None or order.get_cart_items < 1:
         return None, _json_error("Cannot checkout with an empty cart.", 400)
@@ -406,8 +525,8 @@ def processOrder(req):
     payment_metadata = payment_intent.metadata.to_dict()
     if payment_metadata.get("user_id") != str(req.user.pk):
         return _json_error("Payment does not match this order.", 400)
+    customer = _get_cart_customer(req, create=True)
     if "shipping" not in data:
-        customer = Customer.objects.filter(user=req.user).first()
         order = Order.objects.filter(customer=customer, complete=False).first()
         shipping = (
             ShippingModel.objects.filter(order=order).order_by("-date_added").first()
@@ -476,7 +595,6 @@ def mark_order_delivered(req):
     return JsonResponse({"status": order.status, "order_id": order.pk})
 
 
-@login_required
 @require_POST
 def shipping_rates(req):
     vendor_error = _vendor_checkout_error(req)
@@ -486,7 +604,9 @@ def shipping_rates(req):
     if data is None:
         return _json_error("Invalid shipping address.", 400)
 
-    customer, _ = Customer.objects.get_or_create(user=req.user)
+    customer = _get_cart_customer(req, create=req.user.is_authenticated)
+    if customer is None:
+        return _json_error("Your cart is empty.", 400)
     order = Order.objects.filter(customer=customer, complete=False).first()
     if order is None or order.get_cart_items < 1:
         return _json_error("Your cart is empty.", 400)
@@ -499,7 +619,11 @@ def shipping_rates(req):
             sender = origin_address()
             recipient = recipient_address(
                 data,
-                req.user.email or data.get("email", ""),
+                (
+                    req.user.email
+                    if req.user.is_authenticated
+                    else data.get("email", "")
+                ),
             )
             shipment = ShippoClient().create_shipment(sender, recipient, parcels)
             rates = serialize_rates(shipment.get("rates", []))
@@ -538,7 +662,8 @@ def shipping_rates(req):
             "customer": customer,
             "address": data.get("address", "").strip(),
             "recipient_name": data.get("name", "").strip(),
-            "recipient_email": req.user.email or data.get("email", ""),
+            "recipient_email": (req.user.email if req.user.is_authenticated else "")
+            or data.get("email", ""),
             "city": data.get("city", "").strip(),
             "state": data.get("state", "").upper(),
             "zipcode": data.get("zipcode", "").strip(),
@@ -559,6 +684,12 @@ def shipping_rates(req):
 def search(request):
     query = request.GET.get('query', '')
     vendor = get_vendor(request.user)
+    customer = _get_cart_customer(request)
+    order = (
+        Order.objects.filter(customer=customer, complete=False).first()
+        if customer
+        else None
+    )
     products = get_catalog_products(
         vendor_id=vendor.pk if vendor else None,
         query=query,
@@ -567,7 +698,7 @@ def search(request):
     context = {
         'products': products,
         'query': query,
-        'cartItems': 0,
+        'cartItems': order.get_cart_items if order and not vendor else 0,
         'categories': get_product_categories(vendor),
         'is_vendor': bool(vendor),
     }
@@ -576,7 +707,7 @@ def search(request):
 
 @login_required
 def account_profile(req):
-    customer = Customer.objects.filter(user=req.user).first()
+    customer = _get_cart_customer(req)
     vendor = Vendor.objects.filter(user=req.user).first()
     order = Order.objects.filter(customer=customer, complete=False).first() if customer else None
     context = {
@@ -592,7 +723,7 @@ def account_profile(req):
 def order_history(req):
     if get_vendor(req.user):
         return redirect("inventory:dashboard")
-    customer, created = Customer.objects.get_or_create(user=req.user)
+    customer = _get_cart_customer(req, create=True)
     orders = Order.objects.filter(
         customer=customer,
         complete=True,
