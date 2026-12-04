@@ -263,6 +263,27 @@ class ProductAdmin(admin.ModelAdmin):
     image_preview.short_description = 'Image Preview'
 
 
+@admin.register(ShippingBox)
+class ShippingBoxAdmin(admin.ModelAdmin):
+    list_display = (
+        "name",
+        "distance_unit",
+        "volume",
+        "max_weight",
+        "tare_weight",
+        "is_active",
+    )
+    list_filter = ("distance_unit", "is_active")
+    search_fields = ("name",)
+    readonly_fields = ("volume",)
+
+    @admin.display(description="Inside volume")
+    def volume(self, obj):
+        if obj is None or obj.max_volume is None:
+            return "Save dimensions to calculate"
+        return f"{obj.max_volume} {obj.distance_unit}^3"
+
+
 admin.site.register(Customer)
 admin.site.register(Product,ProductAdmin)
 @admin.register(Order)

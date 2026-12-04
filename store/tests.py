@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -25,10 +26,26 @@ from allauth.account.models import EmailAddress
 from PIL import Image
 
 from ecommerce.middleware import ExceptionLoggingMiddleware
-from .admin import CategoryAdmin, OrderAdmin, ProductAdmin, ProductAdminForm
+from .admin import (
+    CategoryAdmin,
+    OrderAdmin,
+    ProductAdmin,
+    ProductAdminForm,
+    ShippingBoxAdmin,
+)
 from .cache import get_catalog_products
 from .forms import SearchForm
-from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
+from .models import (
+    Category,
+    Customer,
+    Order,
+    OrderItem,
+    Product,
+    ProductReview,
+    ReturnShipment,
+    ShippingBox,
+    ShippingModel,
+)
 from .management.commands.import_products import Command
 from inventory.models import Vendor
 from .product_sku import generate_product_sku
@@ -59,6 +76,24 @@ def create_test_product(**fields):
         )[0],
     )
     return Product.objects.create(**fields)
+
+
+def create_test_shipping_box(**fields):
+    defaults = {
+        "name": "Test Shipping Box",
+        "distance_unit": "in",
+        "inner_length": Decimal("14.00"),
+        "inner_width": Decimal("20.00"),
+        "inner_height": Decimal("18.00"),
+        "outer_length": Decimal("16.00"),
+        "outer_width": Decimal("22.00"),
+        "outer_height": Decimal("20.00"),
+        "tare_weight": Decimal("0.80"),
+        "max_weight": Decimal("40.00"),
+        "is_active": True,
+    }
+    defaults.update(fields)
+    return ShippingBox.objects.create(**defaults)
 
 
 class ShippoClientTests(TestCase):
@@ -303,6 +338,7 @@ class ShippoClientTests(TestCase):
         OrderItem.objects.create(order=order, product=physical, quantity=2)
         OrderItem.objects.create(order=order, product=digital, quantity=1)
         OrderItem.objects.create(order=order, product=None, quantity=1)
+        create_test_shipping_box(is_active=False)
 
         self.assertEqual(order_parcels(order), [
             {
@@ -332,6 +368,186 @@ class ShippoClientTests(TestCase):
         item.quantity = 0
         item.save()
         with self.assertRaisesMessage(InvalidParcelError, "A valid quantity is required for Unpacked."):
+            order_parcels(order)
+
+    def test_order_parcels_does_not_create_a_carton_for_digital_only_orders(self):
+        order = Order.objects.create()
+        digital_product = create_test_product(
+            name="Digital Product",
+            price=Decimal("5.00"),
+            digital=True,
+        )
+        OrderItem.objects.create(order=order, product=digital_product, quantity=1)
+        create_test_shipping_box()
+
+        self.assertEqual(order_parcels(order), [])
+
+    def test_order_parcels_consolidates_ten_items_with_outer_box_weight(self):
+        order = Order.objects.create()
+        item_specs = [
+            ("Shoes", 4, "2.50", "14.00", "10.00", "5.00"),
+            ("Top", 3, "0.75", "12.00", "10.00", "2.00"),
+            ("Chinos", 2, "1.35", "13.00", "10.00", "3.00"),
+            ("Dress", 1, "1.25", "12.00", "10.00", "3.00"),
+        ]
+        for name, quantity, weight, length, width, height in item_specs:
+            product = create_test_product(
+                name=name,
+                price=Decimal("10.00"),
+                shipping_weight=Decimal(weight),
+                shipping_length=Decimal(length),
+                shipping_width=Decimal(width),
+                shipping_height=Decimal(height),
+            )
+            OrderItem.objects.create(order=order, product=product, quantity=quantity)
+        create_test_shipping_box()
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "16.00",
+            "width": "22.00",
+            "height": "20.00",
+            "distance_unit": "in",
+            "weight": "17.00",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_uses_smallest_fitting_box_and_adds_tare(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            name="Large box",
+            inner_length=Decimal("20.00"),
+            inner_width=Decimal("20.00"),
+            inner_height=Decimal("20.00"),
+            outer_length=Decimal("22.00"),
+            outer_width=Decimal("22.00"),
+            outer_height=Decimal("22.00"),
+        )
+        create_test_shipping_box(
+            name="Small box",
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("2.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("4.00"),
+            tare_weight=Decimal("0.25"),
+        )
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "12.00",
+            "width": "10.00",
+            "height": "4.00",
+            "distance_unit": "in",
+            "weight": "1.50",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_uses_multiple_boxes_when_gross_weight_limit_is_reached(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=3)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+            tare_weight=Decimal("0.50"),
+            max_weight=Decimal("3.00"),
+        )
+
+        self.assertEqual(order_parcels(order), [
+            {
+                "length": "12.00",
+                "width": "10.00",
+                "height": "6.00",
+                "distance_unit": "in",
+                "weight": "3.00",
+                "mass_unit": "lb",
+            },
+            {
+                "length": "12.00",
+                "width": "10.00",
+                "height": "6.00",
+                "distance_unit": "in",
+                "weight": "1.75",
+                "mass_unit": "lb",
+            },
+        ])
+
+    def test_order_parcels_supports_rotated_items_and_centimeter_boxes(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Rotated Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.00"),
+            shipping_length=Decimal("8.00"),
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("4.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            distance_unit="cm",
+            inner_length=Decimal("25.40"),
+            inner_width=Decimal("20.32"),
+            inner_height=Decimal("10.16"),
+            outer_length=Decimal("30.48"),
+            outer_width=Decimal("25.40"),
+            outer_height=Decimal("15.24"),
+            tare_weight=Decimal("0.20"),
+            max_weight=Decimal("5.00"),
+        )
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "30.48",
+            "width": "25.40",
+            "height": "15.24",
+            "distance_unit": "cm",
+            "weight": "1.20",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_rejects_items_that_fit_no_active_box(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Oversized Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.00"),
+            shipping_length=Decimal("14.00"),
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("5.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+        )
+
+        with self.assertRaisesMessage(
+            InvalidParcelError,
+            "No active shipping box can fit every physical item",
+        ):
             order_parcels(order)
 
 
@@ -706,6 +922,27 @@ class StoreModelTests(TestCase):
         self.assertEqual(str(shipping), "1 Main Street")
         self.assertEqual(str(self.order), "None")
         self.assertEqual(self.order.status, Order.STATUS_PENDING)
+
+    def test_shipping_box_validates_outer_dimensions_and_maximum_gross_weight(self):
+        box = ShippingBox(
+            name="Invalid Box",
+            distance_unit="in",
+            inner_length=Decimal("14.00"),
+            inner_width=Decimal("20.00"),
+            inner_height=Decimal("18.00"),
+            outer_length=Decimal("13.00"),
+            outer_width=Decimal("22.00"),
+            outer_height=Decimal("20.00"),
+            tare_weight=Decimal("2.00"),
+            max_weight=Decimal("2.00"),
+        )
+
+        with self.assertRaises(ValidationError) as raised:
+            box.full_clean()
+
+        self.assertIn("outer_length", raised.exception.message_dict)
+        self.assertIn("max_weight", raised.exception.message_dict)
+        self.assertEqual(box.max_volume, Decimal("5040.000000"))
 
     def test_product_review_summary_and_latest_review(self):
         review = ProductReview.objects.create(
@@ -1546,6 +1783,66 @@ class StoreViewTests(TestCase):
         )
         self.assertEqual(invalid_response.status_code, 400)
         self.assertEqual(create_shipment.call_count, 1)
+
+    @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
+    @patch("store.views.ShippoClient.create_shipment")
+    def test_shipping_quote_uses_configured_carton_manifest(self, create_shipment):
+        self.client.force_login(self.user)
+        customer = Customer.objects.create(user=self.user)
+        order = Order.objects.create(customer=customer)
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=2)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+            tare_weight=Decimal("0.50"),
+        )
+        create_shipment.return_value = {
+            "object_id": "packed_shipment",
+            "rates": [{
+                "object_id": "packed_rate",
+                "amount": "7.50",
+                "provider": "UPS",
+            }],
+        }
+
+        response = self.client.post(
+            reverse("shipping_rates"),
+            data=json.dumps({
+                "name": "Shopper",
+                "address": "1 Main Street",
+                "city": "Springfield",
+                "state": "IL",
+                "zipcode": "62701",
+            }),
+            content_type="application/json",
+        )
+
+        expected_parcels = [{
+            "length": "12.00",
+            "width": "10.00",
+            "height": "6.00",
+            "distance_unit": "in",
+            "weight": "3.00",
+            "mass_unit": "lb",
+        }]
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(create_shipment.call_args.args[2], expected_parcels)
+        self.assertEqual(
+            ShippingModel.objects.get(order=order).parcel_manifest,
+            expected_parcels,
+        )
 
     @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
     @patch("store.views.ShippoClient.create_shipment")
@@ -2547,11 +2844,20 @@ class AdminTests(TestCase):
         )
 
     def test_store_models_are_registered_with_admin(self):
-        for model in (Category, Customer, Product, Order, OrderItem, ShippingModel):
+        for model in (
+            Category,
+            Customer,
+            Product,
+            Order,
+            OrderItem,
+            ShippingBox,
+            ShippingModel,
+        ):
             with self.subTest(model=model):
                 self.assertIn(model, admin.site._registry)
 
         self.assertIsInstance(admin.site._registry[Category], CategoryAdmin)
+        self.assertIsInstance(admin.site._registry[ShippingBox], ShippingBoxAdmin)
         product_admin = admin.site._registry[Product]
         self.assertIsInstance(product_admin, ProductAdmin)
         self.assertIn("name", product_admin.search_fields)
