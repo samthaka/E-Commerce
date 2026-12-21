@@ -3,6 +3,7 @@ import io
 import json
 import zipfile
 from decimal import Decimal
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
 
@@ -2779,6 +2780,18 @@ class StoreViewTests(TestCase):
         track.assert_called_once_with("USPS", "RETURN123")
 
 
+class OAuthDependencyTests(SimpleTestCase):
+    def test_allauth_uses_pyjwt_compatible_module(self):
+        from allauth.socialaccount.internal import jwtkit
+
+        self.assertTrue(callable(jwtkit.jwt.decode))
+        self.assertTrue(issubclass(jwtkit.jwt.PyJWTError, Exception))
+
+    def test_legacy_jwt_distribution_is_not_installed(self):
+        with self.assertRaises(PackageNotFoundError):
+            version("jwt")
+
+
 class AuthenticationAndAccountTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(
@@ -2795,6 +2808,31 @@ class AuthenticationAndAccountTests(TestCase):
         self.assertEqual(signup_response.status_code, 200)
         self.assertContains(login_response, "Sign in")
         self.assertContains(signup_response, "Create your account")
+
+    def test_user_can_sign_in_with_username_or_email_and_password(self):
+        EmailAddress.objects.create(
+            user=self.user,
+            email=self.user.email,
+            verified=True,
+            primary=True,
+        )
+
+        for login in (self.user.username, self.user.email):
+            with self.subTest(login=login):
+                response = self.client.post(
+                    reverse("account_login"),
+                    {
+                        "login": login,
+                        "password": "secure-pass",
+                    },
+                )
+
+                self.assertRedirects(response, reverse("store"))
+                self.assertEqual(
+                    int(self.client.session["_auth_user_id"]),
+                    self.user.pk,
+                )
+                self.client.logout()
 
     def test_authenticated_customer_can_view_profile(self):
         self.client.force_login(self.user)
