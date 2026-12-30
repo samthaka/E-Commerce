@@ -12,6 +12,13 @@
         <a href="{% url 'cart' %}" class="checkout-back-link"><span aria-hidden="true">←</span> Back to cart</a>
     </header>
 
+    {% if not request.user.is_authenticated %}
+    <div class="alert alert-info guest-checkout-notice" role="note">
+        Your cart is saved. You can view delivery quotes as a guest, but you need to
+        create an account or sign in before placing your order.
+    </div>
+    {% endif %}
+
     <div class="checkout-layout">
         <div class="checkout-main">
             <section class="checkout-card" aria-labelledby="delivery-heading">
@@ -32,7 +39,7 @@
                         <div class="form-field">
                             <label for="checkout-email">Email address</label>
                             <input id="checkout-email" required class="form-control" type="email" name="email"
-                                autocomplete="email" placeholder="you@example.com">
+                                value="{{ email|default:'' }}" autocomplete="email" placeholder="you@example.com">
                         </div>
                     </div>
                     {% if requires_shipping %}
@@ -44,7 +51,7 @@
                         <div class="form-field">
                             <label for="recipient-name">Recipient name</label>
                             <input id="recipient-name" required class="form-control" type="text" name="recipient_name"
-                                value="{{ latest_shipping.recipient_name|default:request.user.get_full_name|default:request.user.username }}"
+                                value="{{ latest_shipping.recipient_name|default:'' }}{% if not latest_shipping and request.user.is_authenticated %}{{ request.user.get_full_name|default:request.user.username }}{% endif %}"
                                 autocomplete="shipping name" placeholder="Jane Smith">
                         </div>
                         <div class="form-field">
@@ -114,6 +121,13 @@
                         </div>
                     </div>
                 </form>
+                {% if not request.user.is_authenticated %}
+                <div id="account-required" class="alert alert-info hidden" role="status" aria-live="polite">
+                    <p class="mb-2">Create an account or sign in before placing your order. Your cart will be ready when you return.</p>
+                    <a class="btn btn-success btn-sm" href="{% url 'account_signup' %}?next={% url 'checkout' %}">Create an account</a>
+                    <a class="btn btn-outline-success btn-sm" href="{% url 'account_login' %}?next={% url 'checkout' %}">Sign in</a>
+                </div>
+                {% endif %}
             </section>
 
             <section class="checkout-card checkout-payment hidden" id="payment-info" aria-labelledby="payment-heading">
@@ -185,6 +199,19 @@
     let paymentElement = null;
     let paymentIntentId = null;
     let paymentRequestVersion = 0;
+    const accountRequired = document.getElementById('account-required');
+
+    function showAccountRequirement() {
+        if (accountRequired) {
+            accountRequired.classList.remove('hidden');
+        }
+    }
+
+    function hideAccountRequirement() {
+        if (accountRequired) {
+            accountRequired.classList.add('hidden');
+        }
+    }
 
     if (user !== 'AnonymousUser') {
         document.getElementById('user-info').remove();
@@ -297,7 +324,15 @@
             radio.name = 'shipping-rate';
             radio.value = rate.object_id;
             radio.required = true;
-            radio.addEventListener('change', () => preparePayment(rate));
+            radio.addEventListener('change', () => {
+                if (user === 'AnonymousUser') {
+                    selectedRate = rate;
+                    showPaymentTotal(rate);
+                    showAccountRequirement();
+                } else {
+                    preparePayment(rate);
+                }
+            });
             const copy = document.createElement('span');
             copy.className = 'rate-option-copy';
             const provider = document.createElement('strong');
@@ -312,7 +347,13 @@
             options.appendChild(label);
             if (rates.length === 1) {
                 radio.checked = true;
-                preparePayment(rate);
+                if (user === 'AnonymousUser') {
+                    selectedRate = rate;
+                    showPaymentTotal(rate);
+                    showAccountRequirement();
+                } else {
+                    preparePayment(rate);
+                }
             }
         });
     }
@@ -329,6 +370,7 @@
             document.getElementById('payment-info').classList.add('hidden');
             document.getElementById('shipping-rates').classList.add('hidden');
             document.getElementById('rate-options').replaceChildren();
+            hideAccountRequirement();
             clearErrors();
         });
     });
@@ -340,6 +382,7 @@
         paymentRequestVersion += 1;
         document.getElementById('payment-info').classList.add('hidden');
         document.getElementById('shipping-rates').classList.add('hidden');
+        hideAccountRequirement();
         document.getElementById('form-button').disabled = true;
         const address = shippingRequired ? {
             name: form.recipient_name.value,

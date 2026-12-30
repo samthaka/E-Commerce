@@ -3,6 +3,7 @@ import io
 import json
 import zipfile
 from decimal import Decimal
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,12 +11,14 @@ from types import SimpleNamespace
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
 
@@ -24,12 +27,29 @@ from allauth.account.models import EmailAddress
 from PIL import Image
 
 from ecommerce.middleware import ExceptionLoggingMiddleware
-from .admin import CategoryAdmin, OrderAdmin, ProductAdmin
+from .admin import (
+    CategoryAdmin,
+    OrderAdmin,
+    ProductAdmin,
+    ProductAdminForm,
+    ShippingBoxAdmin,
+)
 from .cache import get_catalog_products
 from .forms import SearchForm
-from .models import Category, Customer, Order, OrderItem, Product, ProductReview, ReturnShipment, ShippingModel
+from .models import (
+    Category,
+    Customer,
+    Order,
+    OrderItem,
+    Product,
+    ProductReview,
+    ReturnShipment,
+    ShippingBox,
+    ShippingModel,
+)
 from .management.commands.import_products import Command
 from inventory.models import Vendor
+from .product_sku import generate_product_sku
 from ecommerce.test_runner import TestEnvironmentRunner as EnvironmentTestRunner
 from .shippo import (
     InvalidParcelError,
@@ -57,6 +77,24 @@ def create_test_product(**fields):
         )[0],
     )
     return Product.objects.create(**fields)
+
+
+def create_test_shipping_box(**fields):
+    defaults = {
+        "name": "Test Shipping Box",
+        "distance_unit": "in",
+        "inner_length": Decimal("14.00"),
+        "inner_width": Decimal("20.00"),
+        "inner_height": Decimal("18.00"),
+        "outer_length": Decimal("16.00"),
+        "outer_width": Decimal("22.00"),
+        "outer_height": Decimal("20.00"),
+        "tare_weight": Decimal("0.80"),
+        "max_weight": Decimal("40.00"),
+        "is_active": True,
+    }
+    defaults.update(fields)
+    return ShippingBox.objects.create(**defaults)
 
 
 class ShippoClientTests(TestCase):
@@ -301,6 +339,7 @@ class ShippoClientTests(TestCase):
         OrderItem.objects.create(order=order, product=physical, quantity=2)
         OrderItem.objects.create(order=order, product=digital, quantity=1)
         OrderItem.objects.create(order=order, product=None, quantity=1)
+        create_test_shipping_box(is_active=False)
 
         self.assertEqual(order_parcels(order), [
             {
@@ -330,6 +369,186 @@ class ShippoClientTests(TestCase):
         item.quantity = 0
         item.save()
         with self.assertRaisesMessage(InvalidParcelError, "A valid quantity is required for Unpacked."):
+            order_parcels(order)
+
+    def test_order_parcels_does_not_create_a_carton_for_digital_only_orders(self):
+        order = Order.objects.create()
+        digital_product = create_test_product(
+            name="Digital Product",
+            price=Decimal("5.00"),
+            digital=True,
+        )
+        OrderItem.objects.create(order=order, product=digital_product, quantity=1)
+        create_test_shipping_box()
+
+        self.assertEqual(order_parcels(order), [])
+
+    def test_order_parcels_consolidates_ten_items_with_outer_box_weight(self):
+        order = Order.objects.create()
+        item_specs = [
+            ("Shoes", 4, "2.50", "14.00", "10.00", "5.00"),
+            ("Top", 3, "0.75", "12.00", "10.00", "2.00"),
+            ("Chinos", 2, "1.35", "13.00", "10.00", "3.00"),
+            ("Dress", 1, "1.25", "12.00", "10.00", "3.00"),
+        ]
+        for name, quantity, weight, length, width, height in item_specs:
+            product = create_test_product(
+                name=name,
+                price=Decimal("10.00"),
+                shipping_weight=Decimal(weight),
+                shipping_length=Decimal(length),
+                shipping_width=Decimal(width),
+                shipping_height=Decimal(height),
+            )
+            OrderItem.objects.create(order=order, product=product, quantity=quantity)
+        create_test_shipping_box()
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "16.00",
+            "width": "22.00",
+            "height": "20.00",
+            "distance_unit": "in",
+            "weight": "17.00",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_uses_smallest_fitting_box_and_adds_tare(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            name="Large box",
+            inner_length=Decimal("20.00"),
+            inner_width=Decimal("20.00"),
+            inner_height=Decimal("20.00"),
+            outer_length=Decimal("22.00"),
+            outer_width=Decimal("22.00"),
+            outer_height=Decimal("22.00"),
+        )
+        create_test_shipping_box(
+            name="Small box",
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("2.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("4.00"),
+            tare_weight=Decimal("0.25"),
+        )
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "12.00",
+            "width": "10.00",
+            "height": "4.00",
+            "distance_unit": "in",
+            "weight": "1.50",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_uses_multiple_boxes_when_gross_weight_limit_is_reached(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=3)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+            tare_weight=Decimal("0.50"),
+            max_weight=Decimal("3.00"),
+        )
+
+        self.assertEqual(order_parcels(order), [
+            {
+                "length": "12.00",
+                "width": "10.00",
+                "height": "6.00",
+                "distance_unit": "in",
+                "weight": "3.00",
+                "mass_unit": "lb",
+            },
+            {
+                "length": "12.00",
+                "width": "10.00",
+                "height": "6.00",
+                "distance_unit": "in",
+                "weight": "1.75",
+                "mass_unit": "lb",
+            },
+        ])
+
+    def test_order_parcels_supports_rotated_items_and_centimeter_boxes(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Rotated Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.00"),
+            shipping_length=Decimal("8.00"),
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("4.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            distance_unit="cm",
+            inner_length=Decimal("25.40"),
+            inner_width=Decimal("20.32"),
+            inner_height=Decimal("10.16"),
+            outer_length=Decimal("30.48"),
+            outer_width=Decimal("25.40"),
+            outer_height=Decimal("15.24"),
+            tare_weight=Decimal("0.20"),
+            max_weight=Decimal("5.00"),
+        )
+
+        self.assertEqual(order_parcels(order), [{
+            "length": "30.48",
+            "width": "25.40",
+            "height": "15.24",
+            "distance_unit": "cm",
+            "weight": "1.20",
+            "mass_unit": "lb",
+        }])
+
+    def test_order_parcels_rejects_items_that_fit_no_active_box(self):
+        order = Order.objects.create()
+        product = create_test_product(
+            name="Oversized Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.00"),
+            shipping_length=Decimal("14.00"),
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("5.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+        )
+
+        with self.assertRaisesMessage(
+            InvalidParcelError,
+            "No active shipping box can fit every physical item",
+        ):
             order_parcels(order)
 
 
@@ -704,6 +923,27 @@ class StoreModelTests(TestCase):
         self.assertEqual(str(shipping), "1 Main Street")
         self.assertEqual(str(self.order), "None")
         self.assertEqual(self.order.status, Order.STATUS_PENDING)
+
+    def test_shipping_box_validates_outer_dimensions_and_maximum_gross_weight(self):
+        box = ShippingBox(
+            name="Invalid Box",
+            distance_unit="in",
+            inner_length=Decimal("14.00"),
+            inner_width=Decimal("20.00"),
+            inner_height=Decimal("18.00"),
+            outer_length=Decimal("13.00"),
+            outer_width=Decimal("22.00"),
+            outer_height=Decimal("20.00"),
+            tare_weight=Decimal("2.00"),
+            max_weight=Decimal("2.00"),
+        )
+
+        with self.assertRaises(ValidationError) as raised:
+            box.full_clean()
+
+        self.assertIn("outer_length", raised.exception.message_dict)
+        self.assertIn("max_weight", raised.exception.message_dict)
+        self.assertEqual(box.max_volume, Decimal("5040.000000"))
 
     def test_product_review_summary_and_latest_review(self):
         review = ProductReview.objects.create(
@@ -1125,15 +1365,88 @@ class StoreViewTests(TestCase):
         )
         self.assertFalse(OrderItem.objects.filter(product=self.bag).exists())
 
-    def test_anonymous_user_cannot_update_cart(self):
+    def test_anonymous_user_can_update_cart_and_reach_checkout(self):
         response = self.client.post(
             reverse("updateitem"),
             data=json.dumps({"productId": self.bag.pk, "action": "add"}),
             content_type="application/json",
         )
 
-        self.assertEqual(response.status_code, 401)
-        self.assertFalse(OrderItem.objects.exists())
+        self.assertEqual(response.status_code, 200)
+        guest_customer = Customer.objects.get(user__isnull=True)
+        guest_order = Order.objects.get(customer=guest_customer, complete=False)
+        self.assertEqual(
+            self.client.session["dhfvbjoeirufw0fi4urjfcrivhfibj"],
+            guest_customer.pk,
+        )
+        self.assertEqual(
+            OrderItem.objects.get(order=guest_order, product=self.bag).quantity,
+            1,
+        )
+
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        cart_response = self.client.get(reverse("cart"))
+        checkout_response = self.client.get(reverse("checkout"))
+
+        self.assertEqual(cart_response.context["cartItems"], 2)
+        self.assertContains(cart_response, "Canvas Bag")
+        self.assertEqual(checkout_response.status_code, 200)
+        self.assertEqual(checkout_response.context["cartItems"], 2)
+        self.assertContains(checkout_response, "Your cart is saved.")
+        self.assertContains(checkout_response, reverse("account_signup"))
+        self.assertContains(checkout_response, reverse("account_login"))
+
+    def test_guest_cart_moves_to_authenticated_customer_after_login(self):
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        guest_customer = Customer.objects.get(user__isnull=True)
+        guest_order = Order.objects.get(customer=guest_customer, complete=False)
+
+        self.client.force_login(self.user)
+        cart_response = self.client.get(reverse("cart"))
+
+        customer = Customer.objects.get(user=self.user)
+        guest_order.refresh_from_db()
+        self.assertEqual(customer.pk, guest_customer.pk)
+        self.assertEqual(guest_order.customer, customer)
+        self.assertEqual(
+            OrderItem.objects.get(order__customer=customer, product=self.bag).quantity,
+            1,
+        )
+        self.assertNotIn("dhfvbjoeirufw0fi4urjfcrivhfibj", self.client.session)
+        self.assertEqual(cart_response.context["cartItems"], 1)
+
+    def test_guest_cart_merges_with_existing_account_cart(self):
+        customer = Customer.objects.create(user=self.user)
+        order = Order.objects.create(customer=customer)
+        OrderItem.objects.create(order=order, product=self.bag, quantity=1)
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.watch.pk, "action": "add"}),
+            content_type="application/json",
+        )
+
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("cart"))
+
+        self.assertEqual(response.context["cartItems"], 3)
+        self.assertEqual(OrderItem.objects.get(order=order, product=self.bag).quantity, 2)
+        self.assertEqual(OrderItem.objects.get(order=order, product=self.watch).quantity, 1)
+        self.assertFalse(
+            Order.objects.filter(customer__user__isnull=True, complete=False).exists()
+        )
 
     def test_update_item_rejects_unknown_action(self):
         self.client.force_login(self.user)
@@ -1378,6 +1691,53 @@ class StoreViewTests(TestCase):
 
     @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
     @patch("store.views.ShippoClient.create_shipment")
+    def test_guest_can_get_shipping_quotes_before_creating_an_account(self, create_shipment):
+        self.client.post(
+            reverse("updateitem"),
+            data=json.dumps({"productId": self.bag.pk, "action": "add"}),
+            content_type="application/json",
+        )
+        guest_customer = Customer.objects.get(user__isnull=True)
+        order = Order.objects.get(customer=guest_customer, complete=False)
+        create_shipment.return_value = {
+            "object_id": "guest_shipment",
+            "rates": [{
+                "object_id": "guest_rate",
+                "amount": "4.25",
+                "currency": "USD",
+                "provider": "USPS",
+                "servicelevel": {"name": "Ground Advantage"},
+            }],
+        }
+        address = {
+            "name": "Guest Shopper",
+            "email": "guest@example.com",
+            "address": "1 Main Street",
+            "city": "Springfield",
+            "state": "IL",
+            "zipcode": "62701",
+            "country": "US",
+        }
+
+        response = self.client.post(
+            reverse("shipping_rates"),
+            data=json.dumps(address),
+            content_type="application/json",
+        )
+        checkout_response = self.client.get(reverse("checkout"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["rates"][0]["amount"], "4.25")
+        self.assertEqual(checkout_response.status_code, 200)
+        self.assertContains(checkout_response, "Create an account")
+        self.assertContains(checkout_response, "guest@example.com")
+        shipping = ShippingModel.objects.get(order=order)
+        self.assertEqual(shipping.customer, guest_customer)
+        self.assertEqual(shipping.recipient_email, "guest@example.com")
+        create_shipment.assert_called_once()
+
+    @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
+    @patch("store.views.ShippoClient.create_shipment")
     def test_shipping_quote_is_limited_to_valid_us_addresses(self, create_shipment):
         self.client.force_login(self.user)
         customer = Customer.objects.create(user=self.user)
@@ -1424,6 +1784,66 @@ class StoreViewTests(TestCase):
         )
         self.assertEqual(invalid_response.status_code, 400)
         self.assertEqual(create_shipment.call_count, 1)
+
+    @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
+    @patch("store.views.ShippoClient.create_shipment")
+    def test_shipping_quote_uses_configured_carton_manifest(self, create_shipment):
+        self.client.force_login(self.user)
+        customer = Customer.objects.create(user=self.user)
+        order = Order.objects.create(customer=customer)
+        product = create_test_product(
+            name="Packed Item",
+            price=Decimal("10.00"),
+            shipping_weight=Decimal("1.25"),
+            shipping_length=Decimal("10.00"),
+            shipping_width=Decimal("8.00"),
+            shipping_height=Decimal("2.00"),
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=2)
+        create_test_shipping_box(
+            inner_length=Decimal("10.00"),
+            inner_width=Decimal("8.00"),
+            inner_height=Decimal("4.00"),
+            outer_length=Decimal("12.00"),
+            outer_width=Decimal("10.00"),
+            outer_height=Decimal("6.00"),
+            tare_weight=Decimal("0.50"),
+        )
+        create_shipment.return_value = {
+            "object_id": "packed_shipment",
+            "rates": [{
+                "object_id": "packed_rate",
+                "amount": "7.50",
+                "provider": "UPS",
+            }],
+        }
+
+        response = self.client.post(
+            reverse("shipping_rates"),
+            data=json.dumps({
+                "name": "Shopper",
+                "address": "1 Main Street",
+                "city": "Springfield",
+                "state": "IL",
+                "zipcode": "62701",
+            }),
+            content_type="application/json",
+        )
+
+        expected_parcels = [{
+            "length": "12.00",
+            "width": "10.00",
+            "height": "6.00",
+            "distance_unit": "in",
+            "weight": "3.00",
+            "mass_unit": "lb",
+        }]
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(create_shipment.call_args.args[2], expected_parcels)
+        self.assertEqual(
+            ShippingModel.objects.get(order=order).parcel_manifest,
+            expected_parcels,
+        )
 
     @override_settings(SHIPPO_API_TOKEN="shippo_test_token", SHIPPO_TEST_MODE=True)
     @patch("store.views.ShippoClient.create_shipment")
@@ -2360,6 +2780,18 @@ class StoreViewTests(TestCase):
         track.assert_called_once_with("USPS", "RETURN123")
 
 
+class OAuthDependencyTests(SimpleTestCase):
+    def test_allauth_uses_pyjwt_compatible_module(self):
+        from allauth.socialaccount.internal import jwtkit
+
+        self.assertTrue(callable(jwtkit.jwt.decode))
+        self.assertTrue(issubclass(jwtkit.jwt.PyJWTError, Exception))
+
+    def test_legacy_jwt_distribution_is_not_installed(self):
+        with self.assertRaises(PackageNotFoundError):
+            version("jwt")
+
+
 class AuthenticationAndAccountTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(
@@ -2376,6 +2808,31 @@ class AuthenticationAndAccountTests(TestCase):
         self.assertEqual(signup_response.status_code, 200)
         self.assertContains(login_response, "Sign in")
         self.assertContains(signup_response, "Create your account")
+
+    def test_user_can_sign_in_with_username_or_email_and_password(self):
+        EmailAddress.objects.create(
+            user=self.user,
+            email=self.user.email,
+            verified=True,
+            primary=True,
+        )
+
+        for login in (self.user.username, self.user.email):
+            with self.subTest(login=login):
+                response = self.client.post(
+                    reverse("account_login"),
+                    {
+                        "login": login,
+                        "password": "secure-pass",
+                    },
+                )
+
+                self.assertRedirects(response, reverse("store"))
+                self.assertEqual(
+                    int(self.client.session["_auth_user_id"]),
+                    self.user.pk,
+                )
+                self.client.logout()
 
     def test_authenticated_customer_can_view_profile(self):
         self.client.force_login(self.user)
@@ -2425,11 +2882,20 @@ class AdminTests(TestCase):
         )
 
     def test_store_models_are_registered_with_admin(self):
-        for model in (Category, Customer, Product, Order, OrderItem, ShippingModel):
+        for model in (
+            Category,
+            Customer,
+            Product,
+            Order,
+            OrderItem,
+            ShippingBox,
+            ShippingModel,
+        ):
             with self.subTest(model=model):
                 self.assertIn(model, admin.site._registry)
 
         self.assertIsInstance(admin.site._registry[Category], CategoryAdmin)
+        self.assertIsInstance(admin.site._registry[ShippingBox], ShippingBoxAdmin)
         product_admin = admin.site._registry[Product]
         self.assertIsInstance(product_admin, ProductAdmin)
         self.assertIn("name", product_admin.search_fields)
@@ -2469,9 +2935,400 @@ class AdminTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "js/product_image_draft.js")
+        self.assertContains(response, "js/product_shipping_requirements.js")
+        self.assertNotContains(response, 'name="sku"')
+        product_form = response.context["adminform"].form
+        self.assertNotIn("sku", product_form.fields)
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertTrue(product_form.fields[field].required)
         list_response = self.client.get(reverse("admin:store_product_changelist"))
         self.assertEqual(list_response.status_code, 200)
         self.assertContains(list_response, "js/product_image_draft.js")
+        self.assertContains(list_response, "js/product_import_draft.js")
+        self.assertContains(list_response, reverse("admin:store_product_import"))
+
+        self.product.sku = "EXISTING-ADMIN-SKU"
+        self.product.save(update_fields=["sku"])
+        edit_response = self.client.get(
+            reverse("admin:store_product_change", args=[self.product.pk])
+        )
+        self.assertEqual(edit_response.status_code, 200)
+        self.assertContains(edit_response, "EXISTING-ADMIN-SKU")
+        self.assertNotContains(edit_response, 'name="sku"')
+
+    def test_admin_add_generates_a_sku_from_product_details(self):
+        product = Product(
+            name="Admin Test Product",
+            vendor=self.product.vendor,
+            price=Decimal("15.00"),
+            category=self.product.category,
+            base_colour="Dark Blue",
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("8.00"),
+            shipping_length=Decimal("12.00"),
+        )
+
+        admin.site._registry[Product].save_model(None, product, None, change=False)
+
+        self.assertEqual(
+            product.sku,
+            "ADMIN-TEST-PRODUCT-TEST-W10H8L12-DARK-BLUE-001",
+        )
+
+    def test_sku_sequence_and_name_truncation(self):
+        product = Product(
+            name="A Product Name",
+            vendor=self.product.vendor,
+            price=Decimal("15.00"),
+            category=self.product.category,
+            shipping_width=Decimal("10.00"),
+            shipping_height=Decimal("8.00"),
+            shipping_length=Decimal("12.00"),
+        )
+        first_sku = generate_product_sku(product)
+        Product.objects.create(
+            name=product.name,
+            vendor=product.vendor,
+            price=product.price,
+            category=product.category,
+            sku=first_sku,
+            shipping_width=product.shipping_width,
+            shipping_height=product.shipping_height,
+            shipping_length=product.shipping_length,
+        )
+
+        self.assertEqual(generate_product_sku(product), first_sku[:-3] + "002")
+
+        product.name = "A" * 200
+        self.assertLessEqual(len(generate_product_sku(product)), 64)
+
+    def test_shipping_dimensions_are_required_for_physical_products_only(self):
+        common_data = {
+            "name": "Shipping Test Product",
+            "vendor": str(self.product.vendor_id),
+            "price": "15.00",
+            "stock_quantity": "10",
+            "description": "Product description",
+            "category": str(self.product.category_id),
+        }
+        physical_form = ProductAdminForm(data={**common_data, "digital": "3"})
+
+        self.assertFalse(physical_form.is_valid())
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertTrue(physical_form.fields[field].required)
+                self.assertIn(field, physical_form.errors)
+
+        zero_dimension_form = ProductAdminForm(
+            data={
+                **common_data,
+                "digital": "3",
+                "shipping_weight": "0",
+                "shipping_length": "10",
+                "shipping_width": "8",
+                "shipping_height": "2",
+            }
+        )
+        self.assertFalse(zero_dimension_form.is_valid())
+        self.assertIn("greater than zero", zero_dimension_form.errors["shipping_weight"][0])
+
+        digital_form = ProductAdminForm(data={**common_data, "digital": "2"})
+
+        self.assertTrue(digital_form.is_valid(), digital_form.errors)
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertFalse(digital_form.fields[field].required)
+                self.assertNotIn(field, digital_form.errors)
+
+    @override_settings(ENV_CONFIG="prod")
+    def test_admin_import_pairs_products_by_image_number(self):
+        admin_user = User.objects.create_superuser(
+            username="import-admin",
+            email="import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Import Vendor",
+            shop_name="Import Vendor Shop",
+            email="import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            (
+                "name,price,category,image_number,sku,description,shipping_weight,"
+                "shipping_length,shipping_width,shipping_height\n"
+                "Zulu Coat,25.00,test,1,CUSTOM-ZULU,Coat,1.00,10,8,2\n"
+                "Alpha Bag,10.00,test,2,,Bag,1.50,12,10,3\n"
+            ).encode(),
+            content_type="text/csv",
+        )
+        image_files = []
+        for name, color in (("2.png", "blue"), ("1.png", "red")):
+            image = io.BytesIO()
+            Image.new("RGB", (2, 2), color=color).save(image, format="PNG")
+            image_files.append(
+                SimpleUploadedFile(name, image.getvalue(), content_type="image/png")
+            )
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, *image_files]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        imported = {
+            product.name: product
+            for product in Product.objects.exclude(pk=self.product.pk)
+        }
+        self.assertEqual(set(imported), {"Alpha Bag", "Zulu Coat"})
+        self.assertEqual(imported["Zulu Coat"].image.name, "1.png")
+        self.assertEqual(imported["Alpha Bag"].image.name, "2.png")
+        self.assertEqual(imported["Alpha Bag"].vendor, vendor)
+        self.assertEqual(
+            imported["Alpha Bag"].sku,
+            "ALPHA-BAG-TEST-W10H3L12-001",
+        )
+        self.assertEqual(imported["Zulu Coat"].sku, "CUSTOM-ZULU")
+
+    def test_admin_import_rejects_mismatched_images_without_creating_products(self):
+        admin_user = User.objects.create_superuser(
+            username="bad-import-admin",
+            email="bad-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Mismatch Vendor",
+            shop_name="Mismatch Vendor Shop",
+            email="mismatch-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            b"name,price,category,image_number\nImported Product,10.00,test,1\n",
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
+        second_image = SimpleUploadedFile("2.png", image.getvalue(), content_type="image/png")
+
+        response = self.client.post(
+            reverse("admin:store_product_import"),
+            {
+                "vendor": str(vendor.pk),
+                "product_files": [csv_file, image_file, second_image],
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Image file number(s) not referenced by the CSV: 2.")
+        self.assertFalse(Product.objects.filter(name="Imported Product").exists())
+
+    def test_admin_import_requires_positive_shipping_fields_for_physical_products(self):
+        admin_user = User.objects.create_superuser(
+            username="physical-import-admin",
+            email="physical-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Physical Import Vendor",
+            shop_name="Physical Import Vendor Shop",
+            email="physical-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+
+        cases = (
+            ("Missing Shipping Data", ",10,8,2", "shipping_weight is required for physical products"),
+            ("Zero Shipping Weight", "0,10,8,2", "shipping_weight must be greater than zero"),
+        )
+        for product_name, dimensions, expected_error in cases:
+            with self.subTest(product_name=product_name):
+                csv_file = SimpleUploadedFile(
+                    "products.csv",
+                    (
+                        "name,price,category,image_number,shipping_weight,shipping_length,"
+                        "shipping_width,shipping_height\n"
+                        f"{product_name},10.00,test,1,{dimensions}\n"
+                    ).encode(),
+                    content_type="text/csv",
+                )
+                image = io.BytesIO()
+                Image.new("RGB", (2, 2)).save(image, format="PNG")
+                image_file = SimpleUploadedFile(
+                    "1.png",
+                    image.getvalue(),
+                    content_type="image/png",
+                )
+
+                response = self.client.post(
+                    reverse("admin:store_product_import"),
+                    {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, expected_error)
+                self.assertFalse(Product.objects.filter(name=product_name).exists())
+
+    def test_admin_import_does_not_require_shipping_fields_for_digital_products(self):
+        admin_user = User.objects.create_superuser(
+            username="digital-import-admin",
+            email="digital-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Digital Import Vendor",
+            shop_name="Digital Import Vendor Shop",
+            email="digital-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            b"name,price,category,image_number,digital\nDigital Item,10.00,test,1,true\n",
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        product = Product.objects.get(name="Digital Item")
+        self.assertTrue(product.digital)
+        self.assertEqual(product.sku, "DIGITAL-ITEM-TEST-DIGITAL-001")
+        for field in ProductAdminForm.SHIPPING_FIELDS:
+            with self.subTest(field=field):
+                self.assertIsNone(getattr(product, field))
+
+    def test_admin_import_accepts_unique_leaf_category_names(self):
+        admin_user = User.objects.create_superuser(
+            username="leaf-name-import-admin",
+            email="leaf-name-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Leaf Name Vendor",
+            shop_name="Leaf Name Vendor Shop",
+            email="leaf-name-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        tops = Category.objects.get(slug="apparel-tops")
+        self.client.force_login(admin_user)
+        csv_file = SimpleUploadedFile(
+            "products.csv",
+            (
+                "name,price,category,image_number,shipping_weight,shipping_length,"
+                "shipping_width,shipping_height\n"
+                "Imported Top,10.00,Tops,1,1.00,10,8,2\n"
+            ).encode(),
+            content_type="text/csv",
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, format="PNG")
+        image_file = SimpleUploadedFile("1.png", image.getvalue(), content_type="image/png")
+
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            response = self.client.post(
+                reverse("admin:store_product_import"),
+                {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Product.objects.get(name="Imported Top").category, tops)
+
+    @override_settings(ENV_CONFIG="prod")
+    def test_admin_can_correct_parent_category_or_create_one(self):
+        admin_user = User.objects.create_superuser(
+            username="category-import-admin",
+            email="category-import-admin@example.com",
+            password="Admin-test-password-2026",
+        )
+        vendor = Vendor.objects.create(
+            full_name="Category Import Vendor",
+            shop_name="Category Import Vendor Shop",
+            email="category-import-vendor@example.com",
+            shop_address="1 Import Street",
+        )
+        apparel = Category.objects.get(slug="apparel")
+        tops = Category.objects.get(slug="apparel-tops")
+        self.client.force_login(admin_user)
+
+        def create_uploads():
+            csv_file = SimpleUploadedFile(
+                "products.csv",
+                (
+                    "name,price,category,image_number,shipping_weight,shipping_length,"
+                    "shipping_width,shipping_height\n"
+                    "Imported Top,10.00,Apparel,1,1.00,10,8,2\n"
+                ).encode(),
+                content_type="text/csv",
+            )
+            image = io.BytesIO()
+            Image.new("RGB", (2, 2)).save(image, format="PNG")
+            image_file = SimpleUploadedFile(
+                "1.png",
+                image.getvalue(),
+                content_type="image/png",
+            )
+            return csv_file, image_file
+
+        csv_file, image_file = create_uploads()
+        response = self.client.post(
+            reverse("admin:store_product_import"),
+            {"vendor": str(vendor.pk), "product_files": [csv_file, image_file]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "js/product_import_draft.js")
+        self.assertContains(response, "Incoming category:")
+        self.assertContains(response, "<code>Apparel</code>")
+        self.assertContains(response, "is a parent category, not a leaf")
+        self.assertContains(response, "Option 1: Correct this row")
+        self.assertContains(response, "Option 2:")
+        self.assertContains(
+            response,
+            f"{reverse('admin:store_category_add')}?parent={apparel.pk}",
+        )
+
+        csv_file, image_file = create_uploads()
+        with TemporaryDirectory() as media_dir, override_settings(MEDIA_ROOT=media_dir):
+            corrected_response = self.client.post(
+                reverse("admin:store_product_import"),
+                {
+                    "vendor": str(vendor.pk),
+                    "product_files": [csv_file, image_file],
+                    "category_override_2": tops.full_path,
+                },
+            )
+
+        self.assertEqual(corrected_response.status_code, 302)
+        product = Product.objects.get(name="Imported Top")
+        self.assertEqual(product.category, tops)
+
+    def test_staff_without_product_add_permission_cannot_import(self):
+        staff_user = User.objects.create_user(
+            username="view-only-staff",
+            email="view-only@example.com",
+            password="Admin-test-password-2026",
+            is_staff=True,
+        )
+        self.client.force_login(staff_user)
+
+        response = self.client.get(reverse("admin:store_product_import"))
+
+        self.assertEqual(response.status_code, 403)
 
     def test_starter_category_taxonomy_is_seeded(self):
         apparel = Category.objects.get(slug="apparel")
