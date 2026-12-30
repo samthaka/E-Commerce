@@ -1,6 +1,9 @@
 import requests
 from django.conf import settings
 
+from .models import ShippingBox
+from .packing import PackingError, pack_parcels
+
 
 class ShippoError(Exception):
     pass
@@ -149,7 +152,13 @@ def order_parcels(order):
             }
             for _ in range(item.quantity)
         )
-    return parcels
+    boxes = list(ShippingBox.objects.filter(is_active=True))
+    if not boxes:
+        return parcels
+    try:
+        return pack_parcels(parcels, boxes)
+    except PackingError as exc:
+        raise InvalidParcelError(str(exc)) from exc
 
 
 def origin_address():

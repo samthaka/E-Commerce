@@ -4,13 +4,7 @@ for(var i = 0; i < updateBtn.length; i++){
     updateBtn[i].addEventListener('click', function(){
         var productId = this.dataset.product
         var action = this.dataset.action
-        
-        if(user === 'AnonymousUser'){
-            console.log("Not logged in")
-        }
-        else{
-            updateUserOrder(productId, action)
-        }
+        updateUserOrder(productId, action)
     })
 }
 
@@ -28,9 +22,15 @@ const updateUserOrder = (id, action) => {
         },
         body: JSON.stringify({'productId': id, 'action': action})
     })
-    .then(res => res.json())
-    .then(data => {
-        console.log(data)
+    .then(async res => {
+        const data = await res.json()
+        if (!res.ok) {
+            throw new Error(data.error || data)
+        }
+        return data
+    })
+    .then(() => {
         location.reload()
     })
+    .catch(error => console.error("Could not update the cart.", error))
 }
